@@ -9,6 +9,7 @@ export interface RepoStatusSummary {
 }
 
 export interface DashboardSummary {
+  window_days: number | null;
   total_runs: number;
   completed_runs: number;
   escalated_runs: number;
@@ -120,6 +121,8 @@ export interface PRRunTimeline {
 }
 
 export interface PolicyExampleResponse {
+  source: "example_template";
+  source_label: string;
   raw_yaml: string;
   policy: Record<string, unknown>;
   immutable_high_risk_paths: string[];
@@ -170,15 +173,58 @@ export interface EvalSummaryReport {
 }
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "";
+const TOKEN_STORAGE_KEY = "mergegate_dashboard_token";
+
+export class ApiHttpError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function getStoredApiToken(): string {
+  try {
+    return (
+      sessionStorage.getItem(TOKEN_STORAGE_KEY) ??
+      import.meta.env.VITE_DASHBOARD_API_TOKEN ??
+      ""
+    );
+  } catch {
+    return import.meta.env.VITE_DASHBOARD_API_TOKEN ?? "";
+  }
+}
+
+export function setStoredApiToken(token: string): void {
+  try {
+    const trimmed = token.trim();
+    if (trimmed) {
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability in restricted browser contexts
+  }
+}
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getStoredApiToken();
+  const authHeaders: Record<string, string> = token
+    ? { Authorization: `Bearer ${token}` }
+    : {};
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders,
+      ...(init?.headers ?? {}),
+    },
     ...init,
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+    throw new ApiHttpError(res.status, `HTTP ${res.status}: ${text || res.statusText}`);
   }
   return (await res.json()) as T;
 }
@@ -188,7 +234,10 @@ export const apiClient = {
     requestJson<{ status: string; app_name: string; provider: string; default_mode: string }>(
       "/health",
     ),
-  getDashboardSummary: () => requestJson<DashboardSummary>("/api/v1/dashboard/summary"),
+  getDashboardSummary: (days?: number | null) => {
+    const qs = days ? `?days=${days}` : "";
+    return requestJson<DashboardSummary>(`/api/v1/dashboard/summary${qs}`);
+  },
   listRuns: (params?: { risk_level?: string; status?: string; decision?: string; limit?: number }) => {
     const q = new URLSearchParams();
     if (params?.risk_level) q.set("risk_level", params.risk_level);

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.agents.approver import ApproverAgent
 from app.agents.reviewer import ReviewerAgent
 from app.agents.steward import StewardAgent
+from app.api.auth import require_dashboard_scope
 from app.api.dashboard import build_dashboard_router
 from app.config import Settings, get_settings
 from app.core.llm_router import LLMRouter
@@ -442,7 +443,11 @@ def create_app(
             reason=first.reason if overall_status == "duplicate" else None,
         )
 
-    @app.get("/api/v1/runs/{pr_run_id}", response_model=PRRunDetailResponse)
+    @app.get(
+        "/api/v1/runs/{pr_run_id}",
+        response_model=PRRunDetailResponse,
+        dependencies=[require_dashboard_scope("read")],
+    )
     async def get_pr_run(pr_run_id: str) -> PRRunDetailResponse:
         with session_factory() as session:
             run = session.get(PRRun, pr_run_id)

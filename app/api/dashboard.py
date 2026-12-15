@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.auth import require_dashboard_scope
 from app.config import Settings
 from app.db.models import AgentTrace, AuditLog, PRRun, PRRunStatus
 from app.policy.engine import IMMUTABLE_HIGH_RISK_PATHS
@@ -35,8 +36,9 @@ class RepoStatusSummary(BaseModel):
 
 
 class DashboardSummaryResponse(BaseModel):
-    """Aggregate KPIs, distributions, and token/cost telemetry for the Dashboard."""
+    """Aggregate KPIs, distributions, and token/cost telemetry computed via SQL aggregations."""
 
+    window_days: int | None = None
     total_runs: int
     completed_runs: int
     escalated_runs: int
@@ -156,8 +158,10 @@ class PolicyValidateResponse(BaseModel):
 
 
 class PolicyExampleResponse(BaseModel):
-    """Example repository policy YAML and parsed schema."""
+    """Local example repository policy template and parsed schema (sandbox only)."""
 
+    source: Literal["example_template"] = "example_template"
+    source_label: str = ".pr-policy.example.yaml (local example template)"
     raw_yaml: str
     policy: PRPolicy
     immutable_high_risk_paths: list[str]
@@ -202,7 +206,7 @@ def build_dashboard_router(
     eval_report_path: Path | None = None,
     eval_dataset_path: Path | None = None,
 ) -> APIRouter:
-    """Create the MergeGate governance console API router."""
+    """Create the authenticated MergeGate governance console API router."""
     router = APIRouter(prefix="/api/v1", tags=["dashboard"])
     policy_file = example_policy_path or DEFAULT_EXAMPLE_POLICY_PATH
     report_file = eval_report_path or DEFAULT_EVAL_REPORT_PATH
@@ -214,71 +218,138 @@ def build_dashboard_router(
     def _get_settings(request: Request) -> Settings:
         return request.app.state.settings  # type: ignore[no-any-return]
 
-    @router.get("/dashboard/summary", response_model=DashboardSummaryResponse)
-    async def get_dashboard_summary(request: Request) -> DashboardSummaryResponse:
+    @router.get(
+        "/dashboard/summary",
+        response_model=DashboardSummaryResponse,
+        dependencies=[require_dashboard_scope("read")],
+    )
+    async def get_dashboard_summary(
+        request: Request,
+        days: int | None = Query(default=None, ge=1, le=365),
+        repo_limit: int = Query(default=50, ge=1, le=200),
+    ) -> DashboardSummaryResponse:
         session_factory = _get_session_factory(request)
+        cutoff = datetime.now(UTC) - timedelta(days=days) if days is not None else None
+        time_filters = [PRRun.created_at >= cutoff] if cutoff is not None else []
+
         with session_factory() as session:
-            runs = session.scalars(select(PRRun).order_by(PRRun.created_at.desc())).all()
+            # 1. Overall totals & token/cost sums computed in SQL
+            totals_row = session.execute(
+                select(
+                    func.count(PRRun.id),
+                    func.coalesce(func.sum(PRRun.total_prompt_tokens), 0),
+                    func.coalesce(func.sum(PRRun.total_completion_tokens), 0),
+                    func.coalesce(func.sum(PRRun.total_cost_usd), 0.0),
+                ).where(*time_filters)
+            ).one()
 
-        total_runs = len(runs)
-        completed_runs = sum(1 for r in runs if r.status == PRRunStatus.COMPLETED.value)
-        escalated_runs = sum(1 for r in runs if r.status == PRRunStatus.ESCALATE_TO_HUMAN.value)
-        failed_runs = sum(1 for r in runs if r.status == PRRunStatus.FAILED.value)
-        in_progress_runs = total_runs - completed_runs - escalated_runs - failed_runs
+            total_runs = int(totals_row[0] or 0)
+            total_prompt = int(totals_row[1] or 0)
+            total_completion = int(totals_row[2] or 0)
+            total_cost = float(totals_row[3] or 0.0)
 
-        risk_dist = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "UNCLASSIFIED": 0}
-        decision_dist = {
-            "AUTO_APPROVE": 0,
-            "REQUEST_CHANGES": 0,
-            "ESCALATE_TO_HUMAN": 0,
-            "PENDING": 0,
-        }
-        mode_dist = {"observe": 0, "enforce": 0}
+            # 2. Status breakdown in SQL
+            status_rows = session.execute(
+                select(PRRun.status, func.count(PRRun.id))
+                .where(*time_filters)
+                .group_by(PRRun.status)
+            ).all()
+            status_counts = {str(s): int(c) for s, c in status_rows}
+            completed_runs = status_counts.get(PRRunStatus.COMPLETED.value, 0)
+            escalated_runs = status_counts.get(PRRunStatus.ESCALATE_TO_HUMAN.value, 0)
+            failed_runs = status_counts.get(PRRunStatus.FAILED.value, 0)
+            in_progress_runs = max(0, total_runs - completed_runs - escalated_runs - failed_runs)
 
-        repo_buckets: dict[str, list[PRRun]] = {}
-        total_prompt = 0
-        total_completion = 0
-        total_cost = 0.0
+            # 3. Risk distribution in SQL
+            risk_dist = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "UNCLASSIFIED": 0}
+            risk_rows = session.execute(
+                select(PRRun.risk_level, func.count(PRRun.id))
+                .where(*time_filters)
+                .group_by(PRRun.risk_level)
+            ).all()
+            for r_level, count in risk_rows:
+                key = str(r_level) if r_level in risk_dist else "UNCLASSIFIED"
+                risk_dist[key] += int(count)
 
-        for run in runs:
-            risk_key = run.risk_level if run.risk_level in risk_dist else "UNCLASSIFIED"
-            risk_dist[risk_key] += 1
+            # 4. Decision distribution in SQL
+            decision_dist = {
+                "AUTO_APPROVE": 0,
+                "REQUEST_CHANGES": 0,
+                "ESCALATE_TO_HUMAN": 0,
+                "PENDING": 0,
+            }
+            dec_rows = session.execute(
+                select(PRRun.decision, func.count(PRRun.id))
+                .where(*time_filters)
+                .group_by(PRRun.decision)
+            ).all()
+            for dec_val, count in dec_rows:
+                key = str(dec_val) if dec_val in decision_dist else "PENDING"
+                decision_dist[key] += int(count)
 
-            dec_key = run.decision if run.decision in decision_dist else "PENDING"
-            decision_dist[dec_key] += 1
+            # 5. Mode distribution in SQL
+            mode_dist = {"observe": 0, "enforce": 0}
+            mode_rows = session.execute(
+                select(PRRun.mode, func.count(PRRun.id))
+                .where(*time_filters)
+                .group_by(PRRun.mode)
+            ).all()
+            for mode_val, count in mode_rows:
+                key = str(mode_val) if mode_val in mode_dist else "observe"
+                mode_dist[key] += int(count)
 
-            mode_key = run.mode if run.mode in mode_dist else "observe"
-            mode_dist[mode_key] += 1
+            # 6. Bounded per-repository summary in SQL (no full-table scan into Python memory)
+            repo_rows = session.execute(
+                select(
+                    PRRun.repo_full_name,
+                    func.count(PRRun.id),
+                    func.coalesce(
+                        func.sum(case((PRRun.decision == "AUTO_APPROVE", 1), else_=0)), 0
+                    ),
+                    func.coalesce(
+                        func.sum(case((PRRun.decision == "ESCALATE_TO_HUMAN", 1), else_=0)), 0
+                    ),
+                    func.coalesce(
+                        func.sum(case((PRRun.decision == "REQUEST_CHANGES", 1), else_=0)), 0
+                    ),
+                    func.max(PRRun.created_at),
+                )
+                .where(*time_filters)
+                .group_by(PRRun.repo_full_name)
+                .order_by(func.max(PRRun.created_at).desc())
+                .limit(repo_limit)
+            ).all()
 
-            total_prompt += run.total_prompt_tokens
-            total_completion += run.total_completion_tokens
-            total_cost += run.total_cost_usd
-            repo_buckets.setdefault(run.repo_full_name, []).append(run)
+            repositories: list[RepoStatusSummary] = []
+            for repo_name, r_total, r_auto, r_esc, r_req, last_dt in repo_rows:
+                latest_mode = session.scalar(
+                    select(PRRun.mode)
+                    .where(PRRun.repo_full_name == repo_name, *time_filters)
+                    .order_by(PRRun.created_at.desc())
+                    .limit(1)
+                )
+                repositories.append(
+                    RepoStatusSummary(
+                        repo_full_name=str(repo_name),
+                        latest_mode=str(latest_mode or "observe"),
+                        total_runs=int(r_total or 0),
+                        auto_approved=int(r_auto or 0),
+                        escalated=int(r_esc or 0),
+                        changes_requested=int(r_req or 0),
+                        last_run_at=last_dt,
+                    )
+                )
 
         total_tokens = total_prompt + total_completion
-        auto_approve_rate = round(decision_dist["AUTO_APPROVE"] / total_runs, 4) if total_runs else 0.0
+        auto_approve_rate = (
+            round(decision_dist["AUTO_APPROVE"] / total_runs, 4) if total_runs else 0.0
+        )
         human_escalation_rate = (
             round(decision_dist["ESCALATE_TO_HUMAN"] / total_runs, 4) if total_runs else 0.0
         )
 
-        repositories: list[RepoStatusSummary] = []
-        for repo_name, repo_runs in sorted(repo_buckets.items()):
-            latest = repo_runs[0]
-            repositories.append(
-                RepoStatusSummary(
-                    repo_full_name=repo_name,
-                    latest_mode=latest.mode,
-                    total_runs=len(repo_runs),
-                    auto_approved=sum(1 for r in repo_runs if r.decision == "AUTO_APPROVE"),
-                    escalated=sum(1 for r in repo_runs if r.decision == "ESCALATE_TO_HUMAN"),
-                    changes_requested=sum(
-                        1 for r in repo_runs if r.decision == "REQUEST_CHANGES"
-                    ),
-                    last_run_at=latest.created_at,
-                )
-            )
-
         return DashboardSummaryResponse(
+            window_days=days,
             total_runs=total_runs,
             completed_runs=completed_runs,
             escalated_runs=escalated_runs,
@@ -298,7 +369,11 @@ def build_dashboard_router(
             repositories=repositories,
         )
 
-    @router.get("/runs", response_model=PRRunListResponse)
+    @router.get(
+        "/runs",
+        response_model=PRRunListResponse,
+        dependencies=[require_dashboard_scope("read")],
+    )
     async def list_pr_runs(
         request: Request,
         risk_level: str | None = Query(default=None),
@@ -342,7 +417,11 @@ def build_dashboard_router(
             items=[_to_run_item(r) for r in runs],
         )
 
-    @router.get("/runs/{pr_run_id}/timeline", response_model=PRRunTimelineResponse)
+    @router.get(
+        "/runs/{pr_run_id}/timeline",
+        response_model=PRRunTimelineResponse,
+        dependencies=[require_dashboard_scope("read")],
+    )
     async def get_pr_run_timeline(
         request: Request,
         pr_run_id: str,
@@ -436,7 +515,11 @@ def build_dashboard_router(
             ci_status=ci_status,
         )
 
-    @router.get("/policy/example", response_model=PolicyExampleResponse)
+    @router.get(
+        "/policy/example",
+        response_model=PolicyExampleResponse,
+        dependencies=[require_dashboard_scope("read")],
+    )
     async def get_policy_example(request: Request) -> PolicyExampleResponse:
         settings = _get_settings(request)
         raw_yaml = (
@@ -446,13 +529,19 @@ def build_dashboard_router(
         )
         parsed = load_policy_yaml(raw_yaml)
         return PolicyExampleResponse(
+            source="example_template",
+            source_label=".pr-policy.example.yaml (local example template)",
             raw_yaml=raw_yaml,
             policy=parsed,
             immutable_high_risk_paths=list(IMMUTABLE_HIGH_RISK_PATHS),
             server_enforce_forbid_test_deletion=settings.enforce_forbid_test_deletion,
         )
 
-    @router.post("/policy/validate", response_model=PolicyValidateResponse)
+    @router.post(
+        "/policy/validate",
+        response_model=PolicyValidateResponse,
+        dependencies=[require_dashboard_scope("read")],
+    )
     async def validate_policy(
         request: Request,
         body: PolicyValidateRequest,
@@ -491,7 +580,11 @@ def build_dashboard_router(
             server_enforce_forbid_test_deletion=settings.enforce_forbid_test_deletion,
         )
 
-    @router.get("/evals/latest", response_model=EvalSummaryReport)
+    @router.get(
+        "/evals/latest",
+        response_model=EvalSummaryReport,
+        dependencies=[require_dashboard_scope("read")],
+    )
     async def get_latest_eval_report() -> EvalSummaryReport:
         if not report_file.exists():
             raise HTTPException(
@@ -501,7 +594,11 @@ def build_dashboard_router(
         raw = json.loads(report_file.read_text(encoding="utf-8"))
         return EvalSummaryReport.model_validate(raw)
 
-    @router.post("/evals/run", response_model=EvalSummaryReport)
+    @router.post(
+        "/evals/run",
+        response_model=EvalSummaryReport,
+        dependencies=[require_dashboard_scope("eval")],
+    )
     async def run_shadow_eval(body: PolicyEvalRunRequest) -> EvalSummaryReport:
         if not dataset_file.exists():
             raise HTTPException(

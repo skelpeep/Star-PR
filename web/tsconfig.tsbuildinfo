@@ -1,1 +1,0 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/api/client.ts","./src/components/badges.tsx","./src/components/diffviewer.tsx","./src/views/dashboardview.tsx","./src/views/policyevalsview.tsx","./src/views/replayview.tsx"],"version":"5.9.3"}

@@ -9,6 +9,9 @@ import { DecisionBadge, RiskBadge } from "../components/Badges";
 
 export function PolicyEvalsView() {
   const [yamlText, setYamlText] = useState("");
+  const [sourceLabel, setSourceLabel] = useState(
+    ".pr-policy.example.yaml (local example template)",
+  );
   const [immutablePaths, setImmutablePaths] = useState<string[]>([".pr-policy.yaml"]);
   const [serverFloor, setServerFloor] = useState<boolean>(true);
   const [validation, setValidation] = useState<PolicyValidateResponse | null>(null);
@@ -26,6 +29,7 @@ export function PolicyEvalsView() {
       if (cancelled) return;
       if (policyEx) {
         setYamlText(policyEx.raw_yaml);
+        setSourceLabel(policyEx.source_label);
         setImmutablePaths(policyEx.immutable_high_risk_paths);
         setServerFloor(policyEx.server_enforce_forbid_test_deletion);
       }
@@ -72,13 +76,19 @@ export function PolicyEvalsView() {
       {/* Left: Policy Editor & Validator */}
       <div className="space-y-4 xl:col-span-5">
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-white">Repository Policy (.pr-policy.yaml)</h2>
+              <h2 className="text-sm font-semibold text-white">
+                Policy Sandbox (Example Template)
+              </h2>
               <p className="mt-0.5 text-xs text-slate-400">
-                Loaded from trusted base_sha · edit below to simulate policy impact
+                Local example template for syntax validation &amp; offline shadow backtesting (not
+                live repository base_sha policy)
               </p>
             </div>
+            <span className="rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+              {sourceLabel}
+            </span>
           </div>
 
           <div className="mt-3 rounded-lg border border-indigo-500/25 bg-indigo-500/10 p-3 text-xs text-indigo-200">

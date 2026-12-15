@@ -21,6 +21,7 @@ build/
 # Node / Web (Phase 5)
 web/node_modules/
 web/dist/
+*.tsbuildinfo
 
 # IDE & OS
 .vscode/

@@ -1,8 +1,8 @@
 # Phase 5 阶段报告：可视化治理控制台（React + Vite + Tailwind）
 
-- **前序基线提交**：`0be2001`
+- **前序基线提交**：`0be2001` → `465e4cb`（初版）→ 验收修复闭环
 - **Git 仓库**：`https://github.com/skelpeep/Star-PR.git` (`main`)
-- **阶段状态**：✅ 已完成全部 5 个阶段交付，前后端构建、71 项离线测试、冷启动导入、静态检查与浏览器可视化巡检全部通过
+- **阶段状态**：✅ 已完成全部 5 个阶段交付及 Phase 5 P1/P2 复审修复（75 项离线测试、17 项冷启动导入、Ruff 静态检查、前端生产构建与浏览器巡检全绿）
 
 ---
 
@@ -30,10 +30,22 @@
 
 | 验收项 | 验证方式 | 结果 | 对应测试 / 证据 |
 | :--- | :--- | :---: | :--- |
-| Dashboard 汇总、筛选列表、单 PR 轨迹/护栏 Diff/复核清单、策略校验与在线回测 API | FastAPI `TestClient` 单元测试 | ✅ 通过（2/2） | `tests/test_dashboard_api.py` |
-| 16 个核心后端模块独立子进程冷启动导入（新增 `app.api.dashboard`） | 子进程冷启动回归 | ✅ 16/16 通过，无循环导入 | `tests/test_imports.py` |
-| 全量后端测试与 Ruff 静态检查（含 Phase 1–4 全部回归） | `pytest -q` & `ruff check app evals tests` | ✅ `71 passed, 1 skipped`，0 Lint 错误 | 全量测试套件 |
-| 前端 TypeScript 严格校验与 Vite 生产构建 | `cd web && npm run build` | ✅ 0 TS 错误，`dist/` 构建成功（2.17s） | `web/dist/` |
+| Dashboard 汇总、筛选列表、单 PR 轨迹/护栏 Diff/复核清单、策略校验与在线回测 API | FastAPI `TestClient` 单元测试 | ✅ 通过（5/5） | `tests/test_dashboard_api.py` |
+| Fail-Closed Bearer 认证与只读/操作员 RBAC（未认证 401、只读 Token 执行评测 403、未配 Token 默认拒绝） | 认证与权限单元测试 | ✅ 通过（2/2） | `tests/test_dashboard_api.py` |
+| Dashboard 汇总 SQL 下推聚合、时间窗口（`?days=7`）与 `repo_limit` 边界控制 | SQL 聚合单元测试 | ✅ 通过（1/1） | `tests/test_dashboard_api.py` |
+| 17 个核心后端模块独立子进程冷启动导入（新增 `app.api.auth`、`app.api.dashboard`） | 子进程冷启动回归 | ✅ 17/17 通过，无循环导入 | `tests/test_imports.py` |
+| 全量后端测试与 Ruff 静态检查（含 Phase 1–4 全部回归） | `pytest -v` & `ruff check app evals tests` | ✅ `75 passed, 1 skipped`，0 Lint 错误 | 全量测试套件 |
+| 前端 TypeScript 严格校验与 Vite 生产构建 | `cd web && npm run build` | ✅ 0 TS 错误，`dist/` 构建成功（2.25s） | `web/dist/` |
+
+### 2.1 验收复审修复记录（P1 / P2 全量闭环）
+1. **修复 P1（Dashboard API 访问控制与 RBAC）**：
+   - 新增 [app/api/auth.py](../../app/api/auth.py)，默认开启 **Fail-Closed 认证**（`MERGEGATE_DASHBOARD_AUTH_ENABLED=true`），支持常量时间比对 `Authorization: Bearer <token>` / `X-MergeGate-Token`。
+   - 区分操作员令牌（`MERGEGATE_DASHBOARD_API_TOKEN`，拥有 `read` + `eval` 权限）与只读查看令牌（`MERGEGATE_DASHBOARD_READONLY_TOKEN`，仅 `read` 权限，访问 `POST /api/v1/evals/run` 返回 `403 Forbidden`）；未携带或无效令牌统一返回 `401 Unauthorized`；仅保留 `/health` 作为公共探针。
+   - 前端 [web/src/api/client.ts](../../web/src/api/client.ts) 与 [web/src/App.tsx](../../web/src/App.tsx) 新增 Bearer Token 输入与 `sessionStorage` 鉴权支持。
+2. **修复 P2（策略页面来源标注与实际一致）**：
+   - `GET /api/v1/policy/example` 显式返回 `source: "example_template"` 与 `source_label`；前端 [PolicyEvalsView.tsx](../../web/src/views/PolicyEvalsView.tsx) 标题与副标题调整为 **Policy Sandbox (Example Template)**，清晰说明当前为本地示例模板沙盒校验与回测，避免与真实仓库 `base_sha` 策略混淆。
+3. **修复 P2（摘要接口全表扫描优化）**：
+   - 将 [app/api/dashboard.py](../../app/api/dashboard.py) 的 `GET /api/v1/dashboard/summary` 全部改写为数据库侧 SQL 聚合查询（`COUNT` / `SUM` / `CASE` / `GROUP BY` / `MAX`），并增加 `days` 时间范围参数与 `repo_limit` 上限；前端 Dashboard 顶部同步提供 `All / 30d / 7d` 时间窗口切换。
 | 浏览器全链路可视化巡检（连接真实 FastAPI + 演示 SQLite 数据） | 浏览器实测 `http://127.0.0.1:3000/` | ✅ 3 大视图正常渲染、护栏 Diff/清单勾选/策略校验/Shadow Backtest 均 200 通过，0 Console 错误 | 本地联调巡检 |
 
 ---

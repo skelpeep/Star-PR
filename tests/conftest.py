@@ -60,6 +60,7 @@ def test_settings() -> Settings:
         llm_model_fast="gpt-4o-mini",
         llm_model_balanced="gpt-4o",
         llm_model_reasoning="claude-3-7-sonnet-20250219",
+        dashboard_auth_enabled=False,
     )
 
 

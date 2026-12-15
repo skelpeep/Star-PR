@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     steward_max_steps_per_attempt: int = Field(default=8, ge=1)
     steward_max_patch_bytes: int = Field(default=65_536, gt=0)
 
+    # Dashboard authentication & RBAC (fail-closed by default)
+    dashboard_auth_enabled: bool = True
+    dashboard_api_token: str = ""
+    dashboard_readonly_token: str = ""
+
     # Dashboard CORS origins (Vite dev server defaults)
     cors_origins: list[str] = Field(
         default_factory=lambda: [

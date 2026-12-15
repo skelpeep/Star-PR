@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -189,10 +191,12 @@ def test_policy_validate_example_and_evals_endpoints(
     app = create_app(settings=test_settings, engine=db_engine, auto_run_pipeline=False)
 
     with TestClient(app) as client:
-        # 1. Example policy
+        # 1. Example policy clearly identifies local template source
         ex = client.get("/api/v1/policy/example")
         assert ex.status_code == 200
         ex_data = ex.json()
+        assert ex_data["source"] == "example_template"
+        assert "local example template" in ex_data["source_label"]
         assert ".pr-policy.yaml" in ex_data["immutable_high_risk_paths"]
         assert ex_data["server_enforce_forbid_test_deletion"] is True
 
@@ -231,3 +235,137 @@ def test_policy_validate_example_and_evals_endpoints(
         assert ev_data["eval_mode"] == "offline_mock"
         # Disabling medium auto-approve reduces auto_approve_rate from 3/8 to 2/8
         assert ev_data["auto_approve_rate"] == 0.25
+
+
+def test_dashboard_api_enforces_401_and_403_rbac(
+    db_engine,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    _low_id, high_id = _seed_dashboard_runs(db_session_factory)
+    secured_settings = Settings(
+        environment="production",
+        database_url="sqlite:///:memory:",
+        dashboard_auth_enabled=True,
+        dashboard_api_token="op-secret-token",
+        dashboard_readonly_token="ro-viewer-token",
+    )
+    app = create_app(settings=secured_settings, engine=db_engine, auto_run_pipeline=False)
+
+    with TestClient(app) as client:
+        # /health remains public for liveness probes
+        assert client.get("/health").status_code == 200
+
+        # Missing token -> 401 on all protected endpoints
+        for method, path, body in [
+            ("GET", "/api/v1/dashboard/summary", None),
+            ("GET", "/api/v1/runs", None),
+            ("GET", f"/api/v1/runs/{high_id}", None),
+            ("GET", f"/api/v1/runs/{high_id}/timeline", None),
+            ("GET", "/api/v1/policy/example", None),
+            ("POST", "/api/v1/policy/validate", {"raw_yaml": "mode: observe\n"}),
+            ("GET", "/api/v1/evals/latest", None),
+            ("POST", "/api/v1/evals/run", {"raw_yaml": None}),
+        ]:
+            resp = client.request(method, path, json=body)
+            assert resp.status_code == 401, f"Expected 401 on {method} {path}, got {resp.status_code}"
+
+        # Wrong token -> 401
+        bad = client.get(
+            "/api/v1/dashboard/summary",
+            headers={"Authorization": "Bearer wrong-token"},
+        )
+        assert bad.status_code == 401
+
+        # Read-only viewer token -> 200 on read endpoints, 403 Forbidden on POST /evals/run
+        ro_headers = {"Authorization": "Bearer ro-viewer-token"}
+        assert client.get("/api/v1/dashboard/summary", headers=ro_headers).status_code == 200
+        assert client.get(f"/api/v1/runs/{high_id}/timeline", headers=ro_headers).status_code == 200
+        assert (
+            client.post("/api/v1/evals/run", json={"raw_yaml": None}, headers=ro_headers).status_code
+            == 403
+        )
+
+        # Operator token -> 200 on read AND eval execution endpoints
+        op_headers = {"Authorization": "Bearer op-secret-token"}
+        assert (
+            client.post("/api/v1/evals/run", json={"raw_yaml": None}, headers=op_headers).status_code
+            == 200
+        )
+
+
+def test_dashboard_fail_closed_when_auth_enabled_without_configured_tokens(db_engine) -> None:
+    default_settings = Settings(
+        environment="production",
+        database_url="sqlite:///:memory:",
+    )
+    assert default_settings.dashboard_auth_enabled is True
+    app = create_app(settings=default_settings, engine=db_engine, auto_run_pipeline=False)
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/dashboard/summary").status_code == 401
+        assert (
+            client.get(
+                "/api/v1/dashboard/summary",
+                headers={"Authorization": "Bearer any-token"},
+            ).status_code
+            == 401
+        )
+
+
+def test_dashboard_summary_sql_time_window_and_repo_limit(
+    test_settings: Settings,
+    db_engine,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    now = datetime.now(UTC)
+    with db_session_factory() as session:
+        session.add_all(
+            [
+                PRRun(
+                    provider="github",
+                    repo_full_name="acme/old-repo",
+                    pr_number=1,
+                    head_sha="sha-old",
+                    mode="observe",
+                    status=PRRunStatus.COMPLETED.value,
+                    risk_level="LOW",
+                    decision="AUTO_APPROVE",
+                    total_prompt_tokens=100,
+                    total_completion_tokens=20,
+                    total_cost_usd=0.001,
+                    created_at=now - timedelta(days=45),
+                    updated_at=now - timedelta(days=45),
+                ),
+                PRRun(
+                    provider="github",
+                    repo_full_name="acme/recent-repo",
+                    pr_number=2,
+                    head_sha="sha-recent",
+                    mode="enforce",
+                    status=PRRunStatus.ESCALATE_TO_HUMAN.value,
+                    risk_level="HIGH",
+                    decision="ESCALATE_TO_HUMAN",
+                    total_prompt_tokens=300,
+                    total_completion_tokens=100,
+                    total_cost_usd=0.004,
+                    created_at=now - timedelta(hours=2),
+                    updated_at=now - timedelta(hours=2),
+                ),
+            ]
+        )
+        session.commit()
+
+    app = create_app(settings=test_settings, engine=db_engine, auto_run_pipeline=False)
+    with TestClient(app) as client:
+        all_time = client.get("/api/v1/dashboard/summary", params={"repo_limit": 1}).json()
+        assert all_time["total_runs"] == 2
+        assert all_time["total_tokens"] == 520
+        assert len(all_time["repositories"]) == 1
+        assert all_time["repositories"][0]["repo_full_name"] == "acme/recent-repo"
+
+        last_7d = client.get("/api/v1/dashboard/summary", params={"days": 7}).json()
+        assert last_7d["window_days"] == 7
+        assert last_7d["total_runs"] == 1
+        assert last_7d["total_tokens"] == 400
+        assert last_7d["risk_distribution"]["HIGH"] == 1
+        assert last_7d["risk_distribution"]["LOW"] == 0
