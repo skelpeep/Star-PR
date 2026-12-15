@@ -1,5 +1,13 @@
 """Multi-agent implementations with strict role and permission boundaries."""
 
+from app.agents.approver import (
+    ApprovalAction,
+    ApprovalDecision,
+    ApproverAgent,
+    ApproverResult,
+    HumanChecklistItem,
+    render_decision_markdown,
+)
 from app.agents.base import AgentResult, BaseAgent
 from app.agents.reviewer import (
     ReviewerAgent,
@@ -19,7 +27,12 @@ from app.agents.steward import (
 
 __all__ = [
     "AgentResult",
+    "ApprovalAction",
+    "ApprovalDecision",
+    "ApproverAgent",
+    "ApproverResult",
     "BaseAgent",
+    "HumanChecklistItem",
     "IsolatedWorkspace",
     "ReviewIssue",
     "ReviewReport",
@@ -30,5 +43,6 @@ __all__ = [
     "StewardStepTrace",
     "StewardToolAction",
     "WorkspaceSecurityError",
+    "render_decision_markdown",
     "render_review_markdown",
 ]

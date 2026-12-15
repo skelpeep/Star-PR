@@ -154,3 +154,102 @@ async def test_get_pr_diff_post_comment_and_get_file_content() -> None:
         assert exc_info.value.status_code == 500
 
     assert all(h == "Bearer ghp_secret" for h in captured_auth_headers)
+
+
+def test_parse_ci_webhook_events() -> None:
+    provider = GitHubProvider(webhook_secret="sec")
+
+    check_suite_payload = (
+        b'{"action":"completed","repository":{"full_name":"acme/shop"},'
+        b'"check_suite":{"head_sha":"sha-ci-1","head_branch":"feat/x","conclusion":"success",'
+        b'"pull_requests":[{"number":19,"base":{"ref":"main","sha":"base-19"},'
+        b'"head":{"ref":"feat/x","sha":"sha-ci-1"}}]}}'
+    )
+    ev = provider.parse_webhook_event(
+        check_suite_payload,
+        {"X-GitHub-Event": "check_suite", "X-GitHub-Delivery": "ci-deliv-1"},
+    )
+    assert ev is not None
+    assert ev.event_type == "check_suite"
+    assert ev.pr_number == 19
+    assert ev.base_sha == "base-19"
+    assert ev.ci_conclusion == "success"
+
+    # Non-PR workflow_run (empty pull_requests) is ignored
+    workflow_no_pr = (
+        b'{"action":"completed","repository":{"full_name":"acme/shop"},'
+        b'"workflow_run":{"head_sha":"sha-push","conclusion":"success","pull_requests":[]}}'
+    )
+    assert (
+        provider.parse_webhook_event(workflow_no_pr, {"X-GitHub-Event": "workflow_run"}) is None
+    )
+
+
+async def test_get_ci_status_reviews_and_labels() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/demo/commits/sha-ok/check-runs":
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {"name": "pytest", "status": "completed", "conclusion": "success"},
+                        {"name": "ruff", "status": "completed", "conclusion": "success"},
+                    ]
+                },
+            )
+        if path == "/repos/acme/demo/commits/sha-fail/check-runs":
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {"name": "pytest", "status": "completed", "conclusion": "failure"},
+                        {"name": "ruff", "status": "completed", "conclusion": "success"},
+                    ]
+                },
+            )
+        if path == "/repos/acme/demo/commits/sha-pending/check-runs":
+            return httpx.Response(
+                200,
+                json={"check_runs": [{"name": "pytest", "status": "in_progress", "conclusion": None}]},
+            )
+        if path == "/repos/acme/demo/commits/sha-none/check-runs":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if path == "/repos/acme/demo/pulls/5/reviews" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 501,
+                    "state": "APPROVED",
+                    "body": "LGTM",
+                    "html_url": "https://github.com/acme/demo/pull/5#pullrequestreview-501",
+                },
+            )
+        if path == "/repos/acme/demo/issues/5/labels" and request.method == "POST":
+            return httpx.Response(200, json=[{"name": "mergegate:approved"}, {"name": "risk:low"}])
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = GitHubProvider(token="ghp_test", http_client=client)
+
+        ok_ci = await provider.get_ci_status("acme/demo", "sha-ok")
+        assert ok_ci.state == "success"
+        assert ok_ci.passed_checks == 2
+
+        fail_ci = await provider.get_ci_status("acme/demo", "sha-fail")
+        assert fail_ci.state == "failure"
+        assert fail_ci.failed_checks == 1
+
+        pending_ci = await provider.get_ci_status("acme/demo", "sha-pending")
+        assert pending_ci.state == "pending"
+
+        unknown_ci = await provider.get_ci_status("acme/demo", "sha-none")
+        assert unknown_ci.state == "unknown"
+
+        approved = await provider.approve_pr("acme/demo", 5, "LGTM")
+        assert approved.id == "501"
+        assert approved.state == "APPROVED"
+
+        labels = await provider.add_labels("acme/demo", 5, ["mergegate:approved", "risk:low"])
+        assert labels == ["mergegate:approved", "risk:low"]
+

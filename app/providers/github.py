@@ -10,9 +10,23 @@ from urllib.parse import quote
 
 import httpx
 
-from app.providers.base import ChangedFile, GitProvider, PRComment, PRDiff, WebhookEvent
+from app.providers.base import (
+    ChangedFile,
+    CICheckItem,
+    CIStatus,
+    GitProvider,
+    PRComment,
+    PRDiff,
+    PRReviewActionResult,
+    WebhookEvent,
+)
 
 SUPPORTED_PR_ACTIONS = frozenset({"opened", "synchronize", "reopened"})
+SUPPORTED_CI_EVENTS = frozenset({"check_suite", "workflow_run"})
+FAILING_CONCLUSIONS = frozenset(
+    {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
+)
+PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 
 class GitHubAPIError(RuntimeError):
@@ -61,7 +75,7 @@ class GitHubProvider(GitProvider):
         headers: dict[str, str] = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "MergeGate/0.1.0",
+            "User-Agent": "MergeGate/0.4.0",
         }
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
@@ -110,11 +124,17 @@ class GitHubProvider(GitProvider):
     def parse_webhook_event(
         self, payload: bytes, headers: Mapping[str, str]
     ) -> WebhookEvent | None:
-        """Parse GitHub pull_request webhook events into a normalized WebhookEvent."""
+        """Parse GitHub pull_request, check_suite, and workflow_run webhook events."""
         event_type = (_get_header_ci(headers, "X-GitHub-Event") or "").strip()
-        if event_type != "pull_request":
-            return None
+        if event_type == "pull_request":
+            return self._parse_pull_request_event(payload, headers)
+        if event_type in SUPPORTED_CI_EVENTS:
+            return self._parse_ci_event(event_type, payload, headers)
+        return None
 
+    def _parse_pull_request_event(
+        self, payload: bytes, headers: Mapping[str, str]
+    ) -> WebhookEvent | None:
         data: dict[str, Any] = json.loads(payload.decode("utf-8"))
         action = str(data.get("action", "")).strip()
         if action not in SUPPORTED_PR_ACTIONS:
@@ -145,7 +165,7 @@ class GitHubProvider(GitProvider):
         return WebhookEvent(
             provider=self.provider_name,
             delivery_id=_get_header_ci(headers, "X-GitHub-Delivery"),
-            event_type=event_type,
+            event_type="pull_request",
             action=action,
             repo_full_name=repo_full_name,
             pr_number=pr_number,
@@ -155,6 +175,59 @@ class GitHubProvider(GitProvider):
             head_branch=str(head.get("ref", "")),
             title=str(pr.get("title", "")),
             author=str(user.get("login", "")),
+            raw_payload=data,
+        )
+
+    def _parse_ci_event(
+        self, event_type: str, payload: bytes, headers: Mapping[str, str]
+    ) -> WebhookEvent | None:
+        data: dict[str, Any] = json.loads(payload.decode("utf-8"))
+        action = str(data.get("action", "")).strip()
+        if action != "completed":
+            return None
+
+        container = data.get(event_type)
+        repo = data.get("repository")
+        if container is None or repo is None:
+            raise ValueError(
+                f"Invalid GitHub {event_type} webhook payload: missing {event_type}/repository"
+            )
+        if not isinstance(container, dict) or not isinstance(repo, dict):
+            raise TypeError(
+                f"Invalid GitHub {event_type} webhook payload: {event_type}/repository must be objects"
+            )
+
+        pull_requests = container.get("pull_requests") or []
+        if not pull_requests or not isinstance(pull_requests, list):
+            return None
+
+        first_pr = pull_requests[0]
+        if not isinstance(first_pr, dict) or "number" not in first_pr:
+            return None
+
+        repo_full_name = str(repo.get("full_name", "")).strip()
+        head_obj = first_pr.get("head") or {}
+        base_obj = first_pr.get("base") or {}
+        head_sha = str(container.get("head_sha") or head_obj.get("sha") or "").strip()
+        if not repo_full_name or not head_sha:
+            raise ValueError(f"Invalid GitHub {event_type} payload: missing repo or head_sha")
+
+        raw_base_sha = str(base_obj.get("sha", "")).strip()
+        conclusion = container.get("conclusion")
+        return WebhookEvent(
+            provider=self.provider_name,
+            delivery_id=_get_header_ci(headers, "X-GitHub-Delivery"),
+            event_type=event_type,
+            action=action,
+            repo_full_name=repo_full_name,
+            pr_number=int(first_pr["number"]),
+            head_sha=head_sha,
+            base_branch=str(base_obj.get("ref", "main")),
+            base_sha=raw_base_sha or None,
+            head_branch=str(container.get("head_branch") or head_obj.get("ref") or ""),
+            title=str(container.get("display_title") or container.get("name") or ""),
+            author=str((data.get("sender") or {}).get("login", "")),
+            ci_conclusion=str(conclusion) if conclusion is not None else None,
             raw_payload=data,
         )
 
@@ -253,6 +326,118 @@ class GitHubProvider(GitProvider):
             decoded_bytes = base64.b64decode(content_raw)
             return decoded_bytes.decode("utf-8")
         return str(content_raw)
+
+    async def get_ci_status(self, repo_full_name: str, ref: str) -> CIStatus:
+        """Fetch and aggregate GitHub Check Runs for a commit ref."""
+        resp = await self._client.get(
+            self._build_url(f"/repos/{repo_full_name}/commits/{ref}/check-runs"),
+            headers=self._request_headers(),
+        )
+        if resp.status_code == 404:
+            return CIStatus(state="unknown")
+        self._raise_for_error(resp)
+
+        payload: dict[str, Any] = resp.json()
+        raw_runs: list[dict[str, Any]] = payload.get("check_runs") or []
+        if not raw_runs:
+            return CIStatus(state="unknown")
+
+        checks: list[CICheckItem] = []
+        passed = 0
+        failed = 0
+        pending = 0
+
+        for run in raw_runs:
+            status_val = str(run.get("status", "queued")).lower()
+            conclusion_raw = run.get("conclusion")
+            conclusion_val = str(conclusion_raw).lower() if conclusion_raw is not None else None
+            checks.append(
+                CICheckItem(
+                    name=str(run.get("name", "unnamed")),
+                    status=status_val,
+                    conclusion=conclusion_val,
+                    details_url=str(run.get("details_url") or run.get("html_url") or ""),
+                )
+            )
+            if status_val != "completed":
+                pending += 1
+            elif conclusion_val in PASSING_CONCLUSIONS:
+                passed += 1
+            elif conclusion_val in FAILING_CONCLUSIONS:
+                failed += 1
+            else:
+                pending += 1
+
+        if failed > 0:
+            overall: str = "failure"
+        elif pending > 0:
+            overall = "pending"
+        elif passed > 0:
+            overall = "success"
+        else:
+            overall = "unknown"
+
+        return CIStatus(
+            state=overall,  # type: ignore[arg-type]
+            total_checks=len(checks),
+            passed_checks=passed,
+            failed_checks=failed,
+            pending_checks=pending,
+            checks=checks,
+        )
+
+    async def _submit_review(
+        self,
+        repo_full_name: str,
+        pr_number: int,
+        *,
+        event: str,
+        body: str,
+    ) -> PRReviewActionResult:
+        resp = await self._client.post(
+            self._build_url(f"/repos/{repo_full_name}/pulls/{pr_number}/reviews"),
+            json={"event": event, "body": body},
+            headers=self._request_headers(),
+        )
+        self._raise_for_error(resp)
+        payload: dict[str, Any] = resp.json()
+        return PRReviewActionResult(
+            id=str(payload["id"]),
+            state=str(payload.get("state", event)),
+            body=str(payload.get("body", body)),
+            url=str(payload.get("html_url", "")),
+        )
+
+    async def approve_pr(
+        self, repo_full_name: str, pr_number: int, body: str
+    ) -> PRReviewActionResult:
+        """Submit an APPROVE pull request review."""
+        return await self._submit_review(repo_full_name, pr_number, event="APPROVE", body=body)
+
+    async def request_changes(
+        self, repo_full_name: str, pr_number: int, body: str
+    ) -> PRReviewActionResult:
+        """Submit a REQUEST_CHANGES pull request review."""
+        return await self._submit_review(
+            repo_full_name, pr_number, event="REQUEST_CHANGES", body=body
+        )
+
+    async def add_labels(
+        self, repo_full_name: str, pr_number: int, labels: list[str]
+    ) -> list[str]:
+        """Attach labels to a pull request."""
+        if not labels:
+            return []
+        resp = await self._client.post(
+            self._build_url(f"/repos/{repo_full_name}/issues/{pr_number}/labels"),
+            json={"labels": labels},
+            headers=self._request_headers(),
+        )
+        self._raise_for_error(resp)
+        payload = resp.json()
+        if isinstance(payload, list):
+            return [str(item.get("name", "")) for item in payload if isinstance(item, dict)]
+        return list(labels)
 
     async def aclose(self) -> None:
         if self._owns_client:

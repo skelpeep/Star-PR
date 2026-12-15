@@ -148,6 +148,7 @@ def test_webhook_to_markdown_comment_end_to_end_observe_mode(
         llm_router=router,
         auto_run_pipeline=True,
         use_semantic_classifier=True,
+        orchestrator_mode="read_only",
     )
 
     payload = build_github_pr_payload(
@@ -319,6 +320,7 @@ def test_webhook_low_risk_missing_policy_falls_back_to_observe_defaults(
         git_provider=provider,
         llm_router=router,
         auto_run_pipeline=True,
+        orchestrator_mode="read_only",
     )
 
     payload = build_github_pr_payload(pr_number=7, head_sha="sha-doc-7", title="Update README")

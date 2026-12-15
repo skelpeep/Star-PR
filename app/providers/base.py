@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -42,8 +42,37 @@ class PRComment(BaseModel):
     url: str = ""
 
 
+class CICheckItem(BaseModel):
+    """Single CI check run or commit status entry."""
+
+    name: str
+    status: str
+    conclusion: str | None = None
+    details_url: str = ""
+
+
+class CIStatus(BaseModel):
+    """Aggregated remote CI status for a commit SHA."""
+
+    state: Literal["pending", "success", "failure", "unknown"] = "unknown"
+    total_checks: int = 0
+    passed_checks: int = 0
+    failed_checks: int = 0
+    pending_checks: int = 0
+    checks: list[CICheckItem] = Field(default_factory=list)
+
+
+class PRReviewActionResult(BaseModel):
+    """Result of submitting a PR review action (APPROVE / REQUEST_CHANGES)."""
+
+    id: str
+    state: str
+    body: str
+    url: str = ""
+
+
 class WebhookEvent(BaseModel):
-    """Normalized pull request webhook event across Git providers."""
+    """Normalized pull request or CI webhook event across Git providers."""
 
     provider: str
     delivery_id: str | None = None
@@ -57,6 +86,7 @@ class WebhookEvent(BaseModel):
     head_branch: str = ""
     title: str = ""
     author: str = ""
+    ci_conclusion: str | None = None
     raw_payload: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -73,7 +103,7 @@ class GitProvider(ABC):
     def parse_webhook_event(
         self, payload: bytes, headers: Mapping[str, str]
     ) -> WebhookEvent | None:
-        """Parse and normalize a supported PR webhook event, or return None if ignored."""
+        """Parse and normalize a supported PR/CI webhook event, or return None if ignored."""
 
     @abstractmethod
     async def get_pr_diff(self, repo_full_name: str, pr_number: int) -> PRDiff:
@@ -88,6 +118,28 @@ class GitProvider(ABC):
         self, repo_full_name: str, file_path: str, ref: str
     ) -> str | None:
         """Fetch UTF-8 content of a file at the given Git ref, or None if not found."""
+
+    @abstractmethod
+    async def get_ci_status(self, repo_full_name: str, ref: str) -> CIStatus:
+        """Fetch aggregated remote CI check status for the given Git ref/SHA."""
+
+    @abstractmethod
+    async def approve_pr(
+        self, repo_full_name: str, pr_number: int, body: str
+    ) -> PRReviewActionResult:
+        """Submit an APPROVE review on the pull request (enforce mode only)."""
+
+    @abstractmethod
+    async def request_changes(
+        self, repo_full_name: str, pr_number: int, body: str
+    ) -> PRReviewActionResult:
+        """Submit a REQUEST_CHANGES review on the pull request (enforce mode only)."""
+
+    @abstractmethod
+    async def add_labels(
+        self, repo_full_name: str, pr_number: int, labels: list[str]
+    ) -> list[str]:
+        """Attach governance labels to the pull request."""
 
     async def aclose(self) -> None:
         """Close any underlying network resources."""

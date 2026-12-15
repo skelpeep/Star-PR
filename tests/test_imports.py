@@ -10,12 +10,15 @@ ISOLATED_MODULES: tuple[str, ...] = (
     "app.agents.base",
     "app.agents.reviewer",
     "app.agents.steward",
+    "app.agents.approver",
     "app.core.llm_router",
     "app.core.sandbox",
     "app.core.guardrails",
     "app.core.review_pipeline",
     "app.core.steward_service",
+    "app.core.state_machine",
     "app.policy.engine",
+    "evals.runner",
 )
 
 

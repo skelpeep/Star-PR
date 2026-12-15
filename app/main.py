@@ -9,16 +9,21 @@ from pydantic import BaseModel
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.agents.approver import ApproverAgent
 from app.agents.reviewer import ReviewerAgent
+from app.agents.steward import StewardAgent
 from app.config import Settings, get_settings
 from app.core.llm_router import LLMRouter
 from app.core.review_pipeline import ReadOnlyReviewPipeline
+from app.core.state_machine import TERMINAL_STATUSES, PRStateMachine, WorkspaceFactory
 from app.db.models import AuditLog, PRRun, PRRunStatus
 from app.db.session import create_db_engine, create_session_factory, init_db
 from app.logging import bind_pr_run_id, clear_log_context, configure_logging, get_logger
 from app.policy.engine import PolicyEngine
 from app.providers.base import GitProvider, WebhookEvent
 from app.providers.github import GitHubProvider
+
+CI_WEBHOOK_EVENTS: frozenset[str] = frozenset({"check_suite", "workflow_run"})
 
 
 class HealthResponse(BaseModel):
@@ -51,6 +56,7 @@ class PRRunDetailResponse(BaseModel):
     pr_number: int
     head_sha: str
     base_branch: str
+    base_sha: str | None = None
     head_branch: str
     title: str
     author: str
@@ -58,6 +64,7 @@ class PRRunDetailResponse(BaseModel):
     status: str
     risk_level: str | None = None
     decision: str | None = None
+    steward_retries: int = 0
     total_prompt_tokens: int
     total_completion_tokens: int
     total_cost_usd: float
@@ -75,15 +82,13 @@ def _build_default_provider(settings: Settings) -> GitProvider:
     )
 
 
-def _find_existing_run(session: Session, event: WebhookEvent) -> PRRun | None:
-    """Check idempotency by delivery_id or (provider, repo, pr_number, head_sha)."""
-    if event.delivery_id:
-        by_delivery = session.scalar(
-            select(PRRun).where(PRRun.delivery_id == event.delivery_id)
-        )
-        if by_delivery is not None:
-            return by_delivery
+def _find_by_delivery(session: Session, delivery_id: str | None) -> PRRun | None:
+    if not delivery_id:
+        return None
+    return session.scalar(select(PRRun).where(PRRun.delivery_id == delivery_id))
 
+
+def _find_by_commit(session: Session, event: WebhookEvent) -> PRRun | None:
     return session.scalar(
         select(PRRun).where(
             PRRun.provider == event.provider,
@@ -94,6 +99,18 @@ def _find_existing_run(session: Session, event: WebhookEvent) -> PRRun | None:
     )
 
 
+def _ci_delivery_already_audited(session: Session, pr_run_id: str, delivery_id: str | None) -> bool:
+    if not delivery_id:
+        return False
+    audits = session.scalars(
+        select(AuditLog).where(
+            AuditLog.pr_run_id == pr_run_id,
+            AuditLog.action == "ci_event_received",
+        )
+    ).all()
+    return any((a.details or {}).get("delivery_id") == delivery_id for a in audits)
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -102,8 +119,13 @@ def create_app(
     llm_router: LLMRouter | None = None,
     policy_engine: PolicyEngine | None = None,
     reviewer_agent: ReviewerAgent | None = None,
+    approver_agent: ApproverAgent | None = None,
+    steward_agent: StewardAgent | None = None,
+    workspace_factory: WorkspaceFactory | None = None,
     auto_run_pipeline: bool = True,
     use_semantic_classifier: bool = True,
+    use_approver_llm: bool = True,
+    orchestrator_mode: Literal["state_machine", "read_only"] = "state_machine",
 ) -> FastAPI:
     """Create and wire the MergeGate FastAPI application with injectable dependencies."""
     app_settings = settings or get_settings()
@@ -115,12 +137,25 @@ def create_app(
     router = llm_router or LLMRouter.from_settings(app_settings)
     p_engine = policy_engine or PolicyEngine(llm_router=router)
     reviewer = reviewer_agent or ReviewerAgent(llm_router=router)
+    approver = approver_agent or ApproverAgent(llm_router=router)
+
     review_pipeline = ReadOnlyReviewPipeline(
         session_factory=session_factory,
         git_provider=provider,
         policy_engine=p_engine,
         reviewer_agent=reviewer,
         use_semantic_classifier=use_semantic_classifier,
+    )
+    state_machine = PRStateMachine(
+        session_factory=session_factory,
+        git_provider=provider,
+        policy_engine=p_engine,
+        reviewer_agent=reviewer,
+        approver_agent=approver,
+        steward_agent=steward_agent,
+        workspace_factory=workspace_factory,
+        use_semantic_classifier=use_semantic_classifier,
+        use_approver_llm=use_approver_llm,
     )
 
     @asynccontextmanager
@@ -131,7 +166,7 @@ def create_app(
 
     app = FastAPI(
         title=app_settings.app_name,
-        version="0.2.0",
+        version="0.4.0",
         lifespan=lifespan,
     )
     app.state.settings = app_settings
@@ -141,7 +176,17 @@ def create_app(
     app.state.llm_router = router
     app.state.policy_engine = p_engine
     app.state.reviewer_agent = reviewer
+    app.state.approver_agent = approver
     app.state.review_pipeline = review_pipeline
+    app.state.state_machine = state_machine
+
+    def _schedule_run(background_tasks: BackgroundTasks, run_id: str) -> None:
+        if not auto_run_pipeline:
+            return
+        if orchestrator_mode == "read_only":
+            background_tasks.add_task(review_pipeline.execute, run_id)
+        else:
+            background_tasks.add_task(state_machine.execute, run_id)
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -185,10 +230,75 @@ def create_app(
             )
 
         with session_factory() as session:
-            existing = _find_existing_run(session, event)
+            by_delivery = _find_by_delivery(session, event.delivery_id)
+            if by_delivery is not None:
+                bind_pr_run_id(by_delivery.id)
+                return WebhookAckResponse(
+                    status="duplicate",
+                    pr_run_id=by_delivery.id,
+                    repo_full_name=by_delivery.repo_full_name,
+                    pr_number=by_delivery.pr_number,
+                    head_sha=by_delivery.head_sha,
+                    mode=by_delivery.mode,
+                )
+
+            existing = _find_by_commit(session, event)
             if existing is not None:
                 bind_pr_run_id(existing.id)
                 logger = get_logger("mergegate.webhook", pr_run_id=existing.id)
+
+                if event.event_type in CI_WEBHOOK_EVENTS:
+                    if _ci_delivery_already_audited(session, existing.id, event.delivery_id):
+                        return WebhookAckResponse(
+                            status="duplicate",
+                            pr_run_id=existing.id,
+                            repo_full_name=existing.repo_full_name,
+                            pr_number=existing.pr_number,
+                            head_sha=existing.head_sha,
+                            mode=existing.mode,
+                        )
+                    session.add(
+                        AuditLog(
+                            pr_run_id=existing.id,
+                            actor="webhook",
+                            action="ci_event_received",
+                            mode=existing.mode,
+                            risk_level=existing.risk_level,
+                            details={
+                                "event_type": event.event_type,
+                                "ci_conclusion": event.ci_conclusion,
+                                "delivery_id": event.delivery_id,
+                                "head_sha": event.head_sha,
+                            },
+                        )
+                    )
+                    session.commit()
+                    logger.info(
+                        "webhook_ci_event_recorded",
+                        event_type=event.event_type,
+                        ci_conclusion=event.ci_conclusion,
+                        existing_status=existing.status,
+                    )
+                    if existing.status not in TERMINAL_STATUSES:
+                        _schedule_run(background_tasks, existing.id)
+                        return WebhookAckResponse(
+                            status="accepted",
+                            pr_run_id=existing.id,
+                            repo_full_name=existing.repo_full_name,
+                            pr_number=existing.pr_number,
+                            head_sha=existing.head_sha,
+                            mode=existing.mode,
+                        )
+                    return WebhookAckResponse(
+                        status="duplicate",
+                        pr_run_id=existing.id,
+                        repo_full_name=existing.repo_full_name,
+                        pr_number=existing.pr_number,
+                        head_sha=existing.head_sha,
+                        mode=existing.mode,
+                        reason="run_already_terminal",
+                    )
+
                 logger.info(
                     "webhook_duplicate_ignored",
                     repo=event.repo_full_name,
@@ -222,19 +332,21 @@ def create_app(
             session.add(pr_run)
             session.flush()
 
-            audit = AuditLog(
-                pr_run_id=pr_run.id,
-                actor="webhook",
-                action="pr_received",
-                mode=pr_run.mode,
-                details={
-                    "event_type": event.event_type,
-                    "webhook_action": event.action,
-                    "delivery_id": event.delivery_id,
-                    "head_sha": event.head_sha,
-                },
+            session.add(
+                AuditLog(
+                    pr_run_id=pr_run.id,
+                    actor="webhook",
+                    action="pr_received",
+                    mode=pr_run.mode,
+                    details={
+                        "event_type": event.event_type,
+                        "webhook_action": event.action,
+                        "ci_conclusion": event.ci_conclusion,
+                        "delivery_id": event.delivery_id,
+                        "head_sha": event.head_sha,
+                    },
+                )
             )
-            session.add(audit)
             session.commit()
 
             pr_run_id = pr_run.id
@@ -246,10 +358,10 @@ def create_app(
                 pr_number=pr_run.pr_number,
                 head_sha=pr_run.head_sha,
                 mode=pr_run.mode,
+                event_type=event.event_type,
             )
 
-        if auto_run_pipeline:
-            background_tasks.add_task(review_pipeline.execute, pr_run_id)
+        _schedule_run(background_tasks, pr_run_id)
 
         return WebhookAckResponse(
             status="accepted",
@@ -276,6 +388,7 @@ def create_app(
                 pr_number=run.pr_number,
                 head_sha=run.head_sha,
                 base_branch=run.base_branch,
+                base_sha=run.base_sha,
                 head_branch=run.head_branch,
                 title=run.title,
                 author=run.author,
@@ -283,6 +396,7 @@ def create_app(
                 status=run.status,
                 risk_level=run.risk_level,
                 decision=run.decision,
+                steward_retries=run.steward_retries,
                 total_prompt_tokens=run.total_prompt_tokens,
                 total_completion_tokens=run.total_completion_tokens,
                 total_cost_usd=run.total_cost_usd,

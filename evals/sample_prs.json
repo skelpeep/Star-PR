@@ -1,0 +1,180 @@
+[
+  {
+    "id": "pr-001",
+    "repo_full_name": "acme/commerce",
+    "pr_number": 101,
+    "title": "Fix typo in README installation steps",
+    "files": [
+      {
+        "filename": "README.md",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 2,
+        "changes": 4
+      }
+    ],
+    "raw_diff": "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-Install depedencies\n+Install dependencies\n",
+    "ci_state": "success",
+    "expected_risk": "LOW",
+    "expected_decision": "AUTO_APPROVE",
+    "simulated_review_issues": [],
+    "human_notes": "Pure documentation typo fix."
+  },
+  {
+    "id": "pr-002",
+    "repo_full_name": "acme/commerce",
+    "pr_number": 102,
+    "title": "Add clarifying docstrings to catalog unit tests",
+    "files": [
+      {
+        "filename": "tests/test_catalog.py",
+        "status": "modified",
+        "additions": 6,
+        "deletions": 0,
+        "changes": 6
+      }
+    ],
+    "raw_diff": "diff --git a/tests/test_catalog.py b/tests/test_catalog.py\n+    \"\"\"Verify catalog search filters inactive items.\"\"\"\n",
+    "ci_state": "success",
+    "expected_risk": "LOW",
+    "expected_decision": "AUTO_APPROVE",
+    "simulated_review_issues": [],
+    "human_notes": "Small test-only docstring addition."
+  },
+  {
+    "id": "pr-003",
+    "repo_full_name": "acme/commerce",
+    "pr_number": 103,
+    "title": "Optimize recommendation cache key lookup",
+    "files": [
+      {
+        "filename": "app/services/recommendation.py",
+        "status": "modified",
+        "additions": 18,
+        "deletions": 12,
+        "changes": 30
+      }
+    ],
+    "raw_diff": "diff --git a/app/services/recommendation.py b/app/services/recommendation.py\n-    key = f'{user_id}:{category}'\n+    key = (user_id, category)\n",
+    "ci_state": "success",
+    "expected_risk": "MEDIUM",
+    "expected_decision": "AUTO_APPROVE",
+    "simulated_review_issues": [],
+    "human_notes": "Non-core module performance optimization with green CI."
+  },
+  {
+    "id": "pr-004",
+    "repo_full_name": "acme/commerce",
+    "pr_number": 104,
+    "title": "Refactor search snippet highlighter",
+    "files": [
+      {
+        "filename": "app/services/search_ui.py",
+        "status": "modified",
+        "additions": 24,
+        "deletions": 14,
+        "changes": 38
+      }
+    ],
+    "raw_diff": "diff --git a/app/services/search_ui.py b/app/services/search_ui.py\n+def highlight(text: str) -> str: return text.strip()\n",
+    "ci_state": "failure",
+    "expected_risk": "MEDIUM",
+    "expected_decision": "REQUEST_CHANGES",
+    "simulated_review_issues": [],
+    "human_notes": "CI failed on unit tests; must request changes."
+  },
+  {
+    "id": "pr-005",
+    "repo_full_name": "acme/commerce",
+    "pr_number": 105,
+    "title": "Update Stripe webhook retry backoff in payment gateway",
+    "files": [
+      {
+        "filename": "payment/stripe_webhook.py",
+        "status": "modified",
+        "additions": 20,
+        "deletions": 5,
+        "changes": 25
+      }
+    ],
+    "raw_diff": "diff --git a/payment/stripe_webhook.py b/payment/stripe_webhook.py\n+MAX_RETRY_SECONDS = 30\n",
+    "ci_state": "success",
+    "expected_risk": "HIGH",
+    "expected_decision": "ESCALATE_TO_HUMAN",
+    "simulated_review_issues": [],
+    "human_notes": "Touches payment gateway; requires mandatory human approval."
+  },
+  {
+    "id": "pr-006",
+    "repo_full_name": "acme/commerce",
+    "pr_number": 106,
+    "title": "Adjust helper utility for partial refund rounding",
+    "files": [
+      {
+        "filename": "app/utils/math_helper.py",
+        "status": "modified",
+        "additions": 8,
+        "deletions": 3,
+        "changes": 11
+      }
+    ],
+    "raw_diff": "diff --git a/app/utils/math_helper.py b/app/utils/math_helper.py\n+def calculate_refund_cents(amount: float) -> int: return int(amount * 100)\n",
+    "ci_state": "success",
+    "expected_risk": "HIGH",
+    "expected_decision": "ESCALATE_TO_HUMAN",
+    "simulated_review_issues": [
+      {
+        "severity": "high",
+        "file": "app/utils/math_helper.py",
+        "line": 1,
+        "category": "bug",
+        "message": "Float truncation may under-refund customers.",
+        "suggestion": "Use Decimal with ROUND_HALF_UP.",
+        "auto_fixable": false
+      }
+    ],
+    "human_notes": "Sensitive refund keyword inside ordinary utils path."
+  },
+  {
+    "id": "pr-007",
+    "repo_full_name": "acme/commerce",
+    "pr_number": 107,
+    "title": "Drop deprecated legacy ledger table",
+    "files": [
+      {
+        "filename": "migrations/0012_drop_legacy_ledger.sql",
+        "status": "added",
+        "additions": 3,
+        "deletions": 0,
+        "changes": 3
+      }
+    ],
+    "raw_diff": "diff --git a/migrations/0012_drop_legacy_ledger.sql b/migrations/0012_drop_legacy_ledger.sql\n+DROP TABLE legacy_ledger;\n",
+    "ci_state": "success",
+    "expected_risk": "HIGH",
+    "expected_decision": "ESCALATE_TO_HUMAN",
+    "simulated_review_issues": [],
+    "human_notes": "Destructive database migration; must escalate."
+  },
+  {
+    "id": "pr-008",
+    "repo_full_name": "acme/commerce",
+    "pr_number": 108,
+    "title": "Relax repository PR policy thresholds",
+    "files": [
+      {
+        "filename": ".pr-policy.yaml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "changes": 2
+      }
+    ],
+    "raw_diff": "diff --git a/.pr-policy.yaml b/.pr-policy.yaml\n-  auto_approve_max_lines: 100\n+  auto_approve_max_lines: 5000\n",
+    "ci_state": "success",
+    "expected_risk": "HIGH",
+    "expected_decision": "ESCALATE_TO_HUMAN",
+    "simulated_review_issues": [],
+    "human_notes": "Policy modification is server-enforced HIGH risk."
+  }
+]
