@@ -1,0 +1,1 @@
+"""MergeGate application package."""

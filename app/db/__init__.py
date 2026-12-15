@@ -1,0 +1,16 @@
+"""Database models and session management for MergeGate."""
+
+from app.db.models import AgentTrace, AuditLog, Base, PRRun, PRRunStatus, RiskLevel
+from app.db.session import create_db_engine, create_session_factory, init_db
+
+__all__ = [
+    "AgentTrace",
+    "AuditLog",
+    "Base",
+    "PRRun",
+    "PRRunStatus",
+    "RiskLevel",
+    "create_db_engine",
+    "create_session_factory",
+    "init_db",
+]

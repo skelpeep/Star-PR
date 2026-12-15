@@ -1,0 +1,41 @@
+version: "1.0"
+mode: "observe" # observe | enforce
+
+limits:
+  max_steward_retries: 3
+  max_tokens_per_pr: 150000
+  auto_approve_max_lines: 100
+  medium_risk_max_lines: 400
+  medium_risk_max_files: 10
+
+risk_rules:
+  high_risk_paths:
+    - "auth/**"
+    - "payment/**"
+    - "order/**"
+    - "billing/**"
+    - "migrations/**"
+    - "**/security/**"
+    - ".github/workflows/**"
+  low_risk_paths:
+    - "docs/**"
+    - "*.md"
+    - "tests/**"
+  high_risk_keywords:
+    - "payment"
+    - "refund"
+    - "order_status"
+    - "balance"
+    - "DROP TABLE"
+    - "ALTER TABLE"
+
+steward:
+  enabled: true
+  allowed_fixes: ["lint", "typecheck", "unit_test"]
+  forbid_test_deletion: true
+
+approvals:
+  auto_approve_low_risk: true
+  auto_approve_medium_risk: true
+  require_ci_pass_for_auto_approve: true
+  require_human_on_high_risk: true
