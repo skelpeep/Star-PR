@@ -38,9 +38,12 @@ class Settings(BaseSettings):
     llm_api_base: str | None = None
     llm_api_key: str | None = None
 
-    # Safety & budget defaults
+    # Safety & budget defaults (server-enforced security floors)
     default_max_steward_retries: int = Field(default=3, ge=0)
     default_max_tokens_per_pr: int = Field(default=150_000, gt=0)
+    enforce_forbid_test_deletion: bool = True
+    steward_max_steps_per_attempt: int = Field(default=8, ge=1)
+    steward_max_patch_bytes: int = Field(default=65_536, gt=0)
 
 
 def get_settings() -> Settings:

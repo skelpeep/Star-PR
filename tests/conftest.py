@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import tempfile
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -71,3 +73,10 @@ def db_engine() -> Generator[Engine, None, None]:
 @pytest.fixture()
 def db_session_factory(db_engine: Engine) -> sessionmaker[Session]:
     return create_session_factory(db_engine)
+
+
+@pytest.fixture()
+def workspace_dir() -> Generator[Path, None, None]:
+    """Cross-platform temp workspace fixture avoiding Windows symlink overhead in pytest tmp_path."""
+    with tempfile.TemporaryDirectory(prefix="mergegate_ws_") as tmp_dir:
+        yield Path(tmp_dir)

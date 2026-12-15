@@ -8,13 +8,27 @@ from app.agents.reviewer import (
     ReviewSeverity,
     render_review_markdown,
 )
+from app.agents.steward import (
+    IsolatedWorkspace,
+    StewardAgent,
+    StewardOutcome,
+    StewardStepTrace,
+    StewardToolAction,
+    WorkspaceSecurityError,
+)
 
 __all__ = [
     "AgentResult",
     "BaseAgent",
+    "IsolatedWorkspace",
     "ReviewIssue",
     "ReviewReport",
     "ReviewSeverity",
     "ReviewerAgent",
+    "StewardAgent",
+    "StewardOutcome",
+    "StewardStepTrace",
+    "StewardToolAction",
+    "WorkspaceSecurityError",
     "render_review_markdown",
 ]

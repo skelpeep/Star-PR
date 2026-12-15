@@ -26,6 +26,9 @@ RISK_TO_REVIEW_DEPTH: dict[RiskLevel, ReviewDepth] = {
     RiskLevel.HIGH: "deep",
 }
 
+# Server-enforced immutable high-risk paths that repo policies cannot weaken.
+IMMUTABLE_HIGH_RISK_PATHS: tuple[str, ...] = (".pr-policy.yaml",)
+
 
 class SemanticRiskAssessment(BaseModel):
     """Structured output returned by the lightweight semantic risk classifier."""
@@ -168,8 +171,11 @@ class PolicyEngine:
         matched_high_paths: list[str] = []
         matched_low_paths: list[str] = []
 
+        effective_high_risk_paths = list(
+            dict.fromkeys([*IMMUTABLE_HIGH_RISK_PATHS, *policy.risk_rules.high_risk_paths])
+        )
         for filename in filenames:
-            if any(match_glob_pattern(filename, pat) for pat in policy.risk_rules.high_risk_paths):
+            if any(match_glob_pattern(filename, pat) for pat in effective_high_risk_paths):
                 matched_high_paths.append(filename)
             if any(match_glob_pattern(filename, pat) for pat in policy.risk_rules.low_risk_paths):
                 matched_low_paths.append(filename)

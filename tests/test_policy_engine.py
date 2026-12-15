@@ -100,6 +100,15 @@ def test_deterministic_risk_tiers() -> None:
     large_res = engine.evaluate_deterministic(large_diff, policy)
     assert large_res.final_risk is RiskLevel.HIGH
 
+    # HIGH via immutable server-enforced rule: modifying .pr-policy.yaml is ALWAYS HIGH
+    weak_policy = PRPolicy.model_validate(
+        {"risk_rules": {"high_risk_paths": [], "low_risk_paths": [".pr-policy.yaml"]}}
+    )
+    policy_change_diff = _make_diff([(".pr-policy.yaml", 2, 1)])
+    policy_change_res = engine.evaluate_deterministic(policy_change_diff, weak_policy)
+    assert policy_change_res.final_risk is RiskLevel.HIGH
+    assert ".pr-policy.yaml" in policy_change_res.matched_high_risk_paths
+
 
 def test_apply_escalation_only_invariants() -> None:
     assert apply_escalation_only(RiskLevel.LOW, RiskLevel.HIGH) == (RiskLevel.HIGH, True, False)
