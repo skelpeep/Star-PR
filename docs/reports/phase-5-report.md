@@ -41,7 +41,7 @@
 1. **修复 P1（Dashboard API 访问控制与 RBAC）**：
    - 新增 [app/api/auth.py](../../app/api/auth.py)，默认开启 **Fail-Closed 认证**（`MERGEGATE_DASHBOARD_AUTH_ENABLED=true`），支持常量时间比对 `Authorization: Bearer <token>` / `X-MergeGate-Token`。
    - 区分操作员令牌（`MERGEGATE_DASHBOARD_API_TOKEN`，拥有 `read` + `eval` 权限）与只读查看令牌（`MERGEGATE_DASHBOARD_READONLY_TOKEN`，仅 `read` 权限，访问 `POST /api/v1/evals/run` 返回 `403 Forbidden`）；未携带或无效令牌统一返回 `401 Unauthorized`；仅保留 `/health` 作为公共探针。
-   - 前端 [web/src/api/client.ts](../../web/src/api/client.ts) 与 [web/src/App.tsx](../../web/src/App.tsx) 新增 Bearer Token 输入与 `sessionStorage` 鉴权支持。
+   - 前端 [web/src/api/client.ts](../../web/src/api/client.ts) 与 [web/src/App.tsx](../../web/src/App.tsx) 新增 Bearer Token 输入与 `sessionStorage` 鉴权支持（**严禁通过 `VITE_*` 环境变量将服务端令牌打入前端静态包**，仅接受用户运行时手动输入）。
 2. **修复 P2（策略页面来源标注与实际一致）**：
    - `GET /api/v1/policy/example` 显式返回 `source: "example_template"` 与 `source_label`；前端 [PolicyEvalsView.tsx](../../web/src/views/PolicyEvalsView.tsx) 标题与副标题调整为 **Policy Sandbox (Example Template)**，清晰说明当前为本地示例模板沙盒校验与回测，避免与真实仓库 `base_sha` 策略混淆。
 3. **修复 P2（摘要接口全表扫描优化）**：

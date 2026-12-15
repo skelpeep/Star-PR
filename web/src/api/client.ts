@@ -186,13 +186,9 @@ export class ApiHttpError extends Error {
 
 export function getStoredApiToken(): string {
   try {
-    return (
-      sessionStorage.getItem(TOKEN_STORAGE_KEY) ??
-      import.meta.env.VITE_DASHBOARD_API_TOKEN ??
-      ""
-    );
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? "";
   } catch {
-    return import.meta.env.VITE_DASHBOARD_API_TOKEN ?? "";
+    return "";
   }
 }
 
