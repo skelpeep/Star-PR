@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import Engine, inspect, text
 
-from app.db.models import Base
+from app.db.models import Base, ExternalAction
 
 MigrationFn = Callable[[Engine], None]
 
@@ -62,9 +62,14 @@ def _migration_0002_add_pr_runs_base_sha(engine: Engine) -> None:
             conn.execute(text("ALTER TABLE pr_runs ADD COLUMN base_sha VARCHAR(64)"))
 
 
+def _migration_0003_create_external_actions(engine: Engine) -> None:
+    ExternalAction.__table__.create(bind=engine, checkfirst=True)
+
+
 MIGRATIONS: tuple[tuple[str, str, MigrationFn], ...] = (
     ("0001", "initial_schema", _migration_0001_initial_schema),
     ("0002", "add_pr_runs_base_sha", _migration_0002_add_pr_runs_base_sha),
+    ("0003", "create_external_actions", _migration_0003_create_external_actions),
 )
 
 

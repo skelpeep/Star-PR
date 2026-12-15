@@ -54,11 +54,13 @@ def test_legacy_database_migrates_base_sha_idempotently() -> None:
 
     assert "base_sha" not in {c["name"] for c in inspect(engine).get_columns("pr_runs")}
 
-    # First init_db applies 0001 and 0002 (adds base_sha)
+    # First init_db applies 0001, 0002 (adds base_sha), and 0003 (creates external_actions)
     init_db(engine)
     cols = {c["name"] for c in inspect(engine).get_columns("pr_runs")}
     assert "base_sha" in cols
-    assert "schema_migrations" in inspect(engine).get_table_names()
+    table_names = set(inspect(engine).get_table_names())
+    assert "schema_migrations" in table_names
+    assert "external_actions" in table_names
 
     # Legacy row is intact and readable via ORM
     session_factory = create_session_factory(engine)

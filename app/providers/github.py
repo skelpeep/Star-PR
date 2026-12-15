@@ -355,6 +355,19 @@ class GitHubProvider(GitProvider):
                 return None
         return str(content_raw)
 
+    async def download_repo_archive(self, repo_full_name: str, ref: str) -> bytes | None:
+        """Download full repository gzip tarball at an immutable commit SHA / ref."""
+        encoded_ref = quote(ref.strip(), safe="")
+        resp = await self._client.get(
+            self._build_url(f"/repos/{repo_full_name}/tarball/{encoded_ref}"),
+            headers=self._request_headers({"Accept": "application/vnd.github+json"}),
+            follow_redirects=True,
+        )
+        if resp.status_code == 404:
+            return None
+        self._raise_for_error(resp)
+        return bytes(resp.content)
+
     async def get_ci_status(self, repo_full_name: str, ref: str) -> CIStatus:
         """Fetch and aggregate ALL paginated GitHub Check Runs for a commit ref."""
         raw_runs: list[dict[str, Any]] = []

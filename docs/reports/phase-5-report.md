@@ -46,6 +46,10 @@
    - `GET /api/v1/policy/example` 显式返回 `source: "example_template"` 与 `source_label`；前端 [PolicyEvalsView.tsx](../../web/src/views/PolicyEvalsView.tsx) 标题与副标题调整为 **Policy Sandbox (Example Template)**，清晰说明当前为本地示例模板沙盒校验与回测，避免与真实仓库 `base_sha` 策略混淆。
 3. **修复 P2（摘要接口全表扫描优化）**：
    - 将 [app/api/dashboard.py](../../app/api/dashboard.py) 的 `GET /api/v1/dashboard/summary` 全部改写为数据库侧 SQL 聚合查询（`COUNT` / `SUM` / `CASE` / `GROUP BY` / `MAX`），并增加 `days` 时间范围参数与 `repo_limit` 上限；前端 Dashboard 顶部同步提供 `All / 30d / 7d` 时间窗口切换。
+4. **整体验收 P1 闭环（完整仓库工作区 + 跨进程原子幂等）**：
+   - **完整仓库归档物化**：在 [app/providers/github.py](../../app/providers/github.py) 实现 `download_repo_archive()`（`GET /repos/{repo}/tarball/{head_sha}`），在 [app/core/workspace_factory.py](../../app/core/workspace_factory.py) 实现 `safe_extract_tarball()`（安全解包完整仓库，剥离 `.git/`、拦截路径穿越/软链/归档炸弹，获取失败时 Fail-Closed 拒绝在残缺工作区上验证），新增依赖未变更模块与未变更测试文件的完整验证回归测试。
+   - **跨进程数据库原子幂等抢占**：在 [app/db/models.py](../../app/db/models.py) 与 [app/db/migrations.py](../../app/db/migrations.py) 新增 `external_actions` 表（`action_key` 唯一约束 + `0003_create_external_actions` 迁移），在 [app/core/state_machine.py](../../app/core/state_machine.py) 改用数据库 `UNIQUE INSERT` / 条件 `UPDATE` 实现跨 Worker 原子抢占、等待收敛与崩溃租约回收，并补充独立双 Worker 共享文件 SQLite 的并发竞态测试（`approve_calls == 1`、`label_calls == 1`）。
+   - **最新复测结果**：`85 passed, 1 skipped`、`ruff check app evals tests` 0 错误、`cd web && npm run build` 通过。
 | 浏览器全链路可视化巡检（连接真实 FastAPI + 演示 SQLite 数据） | 浏览器实测 `http://127.0.0.1:3000/` | ✅ 3 大视图正常渲染、护栏 Diff/清单勾选/策略校验/Shadow Backtest 均 200 通过，0 Console 错误 | 本地联调巡检 |
 
 ---

@@ -127,6 +127,10 @@ class GitProvider(ABC):
     ) -> str | None:
         """Fetch UTF-8 content of a file at the given Git ref, or None if not found."""
 
+    async def download_repo_archive(self, repo_full_name: str, ref: str) -> bytes | None:
+        """Download a full repository tarball (.tar.gz) snapshot at the exact Git ref/SHA."""
+        return None
+
     @abstractmethod
     async def get_ci_status(self, repo_full_name: str, ref: str) -> CIStatus:
         """Fetch aggregated remote CI check status for the given Git ref/SHA."""

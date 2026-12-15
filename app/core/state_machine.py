@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agents.approver import (
@@ -17,7 +20,7 @@ from app.agents.approver import (
 from app.agents.reviewer import ReviewerAgent, ReviewReport
 from app.agents.steward import IsolatedWorkspace, StewardAgent, StewardOutcome
 from app.core.llm_router import ModelTier, TokenBudgetExceededError
-from app.db.models import AgentTrace, AuditLog, PRRun, PRRunStatus
+from app.db.models import AgentTrace, AuditLog, ExternalAction, PRRun, PRRunStatus
 from app.logging import bind_pr_run_id, get_logger
 from app.policy.engine import PolicyEngine, PolicyEvaluationResult
 from app.policy.schema import load_policy_yaml
@@ -31,6 +34,16 @@ TERMINAL_STATUSES: frozenset[str] = frozenset(
 WorkspaceFactory = Callable[
     [str, int, str], IsolatedWorkspace | Awaitable[IsolatedWorkspace]
 ]
+
+
+class ExternalActionInProgressError(RuntimeError):
+    """Raised when another worker holds an active DB claim on the same external action_key."""
+
+    def __init__(self, action_key: str) -> None:
+        super().__init__(
+            f"External action '{action_key}' is currently in progress on another worker"
+        )
+        self.action_key = action_key
 
 
 class StateMachineResult(BaseModel):
@@ -114,6 +127,8 @@ class PRStateMachine:
         verify_commands: list[list[str]] | None = None,
         use_semantic_classifier: bool = True,
         use_approver_llm: bool = True,
+        action_claim_wait_seconds: float = 5.0,
+        action_stale_lease_seconds: float = 120.0,
     ) -> None:
         self._session_factory = session_factory
         self._git_provider = git_provider
@@ -125,6 +140,8 @@ class PRStateMachine:
         self._verify_commands = verify_commands or [["pytest", "-q"]]
         self._use_semantic_classifier = use_semantic_classifier
         self._use_approver_llm = use_approver_llm
+        self._action_claim_wait_seconds = action_claim_wait_seconds
+        self._action_stale_lease_seconds = action_stale_lease_seconds
         self._run_locks: dict[str, asyncio.Lock] = {}
         self._run_lock_waiters: dict[str, int] = {}
 
@@ -135,19 +152,90 @@ class PRStateMachine:
             self._run_locks[pr_run_id] = lock
         return lock
 
-    def _find_succeeded_action(self, pr_run_id: str, action_key: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _ensure_utc(dt: datetime) -> datetime:
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+    def _try_claim_external_action(
+        self,
+        *,
+        pr_run_id: str,
+        action_key: str,
+        action_type: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically claim action_key via DB UNIQUE constraint / conditional UPDATE.
+
+        Returns:
+            ("claimed", None)        -> caller exclusively owns execution across all workers
+            ("succeeded", payload)   -> already completed by another attempt/worker
+            ("in_progress", None)    -> another worker holds a fresh active lease
+        """
+        now = datetime.now(UTC)
         with self._session_factory() as session:
-            audits = session.scalars(
-                select(AuditLog).where(
-                    AuditLog.pr_run_id == pr_run_id,
-                    AuditLog.action == "external_action_succeeded",
+            existing = session.scalar(
+                select(ExternalAction).where(ExternalAction.action_key == action_key)
+            )
+            if existing is None:
+                try:
+                    session.add(
+                        ExternalAction(
+                            action_key=action_key,
+                            pr_run_id=pr_run_id,
+                            action_type=action_type,
+                            status="IN_PROGRESS",
+                            claimed_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    session.commit()
+                    return "claimed", None
+                except IntegrityError:
+                    session.rollback()
+                    existing = session.scalar(
+                        select(ExternalAction).where(ExternalAction.action_key == action_key)
+                    )
+                    if existing is None:
+                        return "in_progress", None
+
+            if existing.status == "SUCCEEDED" and existing.result_payload is not None:
+                return "succeeded", dict(existing.result_payload)
+
+            if existing.status == "FAILED":
+                res = session.execute(
+                    update(ExternalAction)
+                    .where(
+                        ExternalAction.action_key == action_key,
+                        ExternalAction.status == "FAILED",
+                    )
+                    .values(
+                        status="IN_PROGRESS",
+                        claimed_at=now,
+                        updated_at=now,
+                        error_message=None,
+                    )
                 )
-            ).all()
-            for entry in audits:
-                details = entry.details or {}
-                if details.get("action_key") == action_key:
-                    return details
-        return None
+                session.commit()
+                if res.rowcount == 1:
+                    return "claimed", None
+                return "in_progress", None
+
+            # status == "IN_PROGRESS": check whether lease expired (crashed worker recovery)
+            claimed_at_utc = self._ensure_utc(existing.claimed_at)
+            if now - claimed_at_utc >= timedelta(seconds=self._action_stale_lease_seconds):
+                res = session.execute(
+                    update(ExternalAction)
+                    .where(
+                        ExternalAction.action_key == action_key,
+                        ExternalAction.status == "IN_PROGRESS",
+                        ExternalAction.claimed_at == existing.claimed_at,
+                    )
+                    .values(claimed_at=now, updated_at=now)
+                )
+                session.commit()
+                if res.rowcount == 1:
+                    return "claimed", None
+
+            return "in_progress", None
 
     async def _execute_idempotent_action(
         self,
@@ -160,10 +248,22 @@ class PRStateMachine:
         action_type: str,
         fn: Callable[[], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
-        """Run a remote Git provider side effect at most once per action_key across retries."""
-        previous = self._find_succeeded_action(pr_run_id, action_key)
-        if previous is not None:
-            return previous
+        """Run a remote Git provider side effect at most once across processes & retries."""
+        deadline = time.monotonic() + self._action_claim_wait_seconds
+
+        while True:
+            claim_state, cached_payload = self._try_claim_external_action(
+                pr_run_id=pr_run_id,
+                action_key=action_key,
+                action_type=action_type,
+            )
+            if claim_state == "succeeded" and cached_payload is not None:
+                return cached_payload
+            if claim_state == "claimed":
+                break
+            if time.monotonic() >= deadline:
+                raise ExternalActionInProgressError(action_key)
+            await asyncio.sleep(0.02)
 
         with self._session_factory() as session:
             session.add(
@@ -179,13 +279,38 @@ class PRStateMachine:
             )
             session.commit()
 
-        result_payload = await fn()
+        try:
+            result_payload = await fn()
+        except Exception as exc:
+            now = datetime.now(UTC)
+            with self._session_factory() as session:
+                session.execute(
+                    update(ExternalAction)
+                    .where(ExternalAction.action_key == action_key)
+                    .values(status="FAILED", error_message=str(exc), updated_at=now)
+                )
+                session.commit()
+            raise
+
         succeeded_details = {
             "action_key": action_key,
             "action_type": action_type,
             **result_payload,
         }
+        remote_id_val = str(result_payload.get("remote_id", "")) or None
+        now = datetime.now(UTC)
         with self._session_factory() as session:
+            session.execute(
+                update(ExternalAction)
+                .where(ExternalAction.action_key == action_key)
+                .values(
+                    status="SUCCEEDED",
+                    remote_id=remote_id_val,
+                    result_payload=succeeded_details,
+                    error_message=None,
+                    updated_at=now,
+                )
+            )
             session.add(
                 AuditLog(
                     pr_run_id=pr_run_id,

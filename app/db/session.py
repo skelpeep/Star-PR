@@ -16,6 +16,7 @@ def create_db_engine(database_url: str, *, echo: bool = False) -> Engine:
 
     if database_url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
+        connect_args["timeout"] = 30.0
         if ":memory:" in database_url:
             engine_kwargs["poolclass"] = StaticPool
 
@@ -27,6 +28,7 @@ def create_db_engine(database_url: str, *, echo: bool = False) -> Engine:
         def _set_sqlite_pragma(dbapi_connection: object, _connection_record: object) -> None:
             cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=30000")
             cursor.close()
 
     return engine

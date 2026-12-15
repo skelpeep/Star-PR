@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -41,26 +43,32 @@ def test_default_create_app_wires_steward_and_workspace_factory(
     assert app.state.state_machine._workspace_factory is not None
 
 
+def _make_tar_gz(files: dict[str, str], root_prefix: str = "acme-demo-sha9") -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel_path, content in files.items():
+            raw = content.encode("utf-8")
+            info = tarfile.TarInfo(name=f"{root_prefix}/{rel_path}")
+            info.size = len(raw)
+            tf.addfile(info, io.BytesIO(raw))
+    return buf.getvalue()
+
+
 async def test_git_provider_workspace_factory_materializes_credential_free_temp_copy(
     workspace_dir: Path,
 ) -> None:
+    archive_bytes = _make_tar_gz(
+        {
+            "app/calc.py": "from app.constants import OFFSET\ndef compute(x: int) -> int:\n    return x + OFFSET\n",
+            "app/constants.py": "OFFSET = 10\n",
+            "tests/test_calc.py": "from app.calc import compute\ndef test_compute():\n    assert compute(5) == 15\n",
+            ".git/config": "[core]\n\trepositoryformatversion = 0\n",
+        }
+    )
+
     def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/repos/acme/demo/pulls/9":
-            if request.headers.get("Accept") == "application/vnd.github.v3.diff":
-                return httpx.Response(200, text="diff --git a/app/calc.py b/app/calc.py\n+x=1\n")
-            return httpx.Response(200, json={"number": 9, "head": {"sha": "sha-9"}})
-        if path == "/repos/acme/demo/pulls/9/files":
-            return httpx.Response(
-                200,
-                json=[{"filename": "app/calc.py", "status": "modified", "additions": 1, "deletions": 0, "changes": 1}],
-            )
-        if path == "/repos/acme/demo/contents/app/calc.py":
-            assert request.url.params.get("ref") == "sha-9"
-            return httpx.Response(
-                200,
-                json={"type": "file", "encoding": "base64", "content": _b64("x = 1\n")},
-            )
+        if request.url.path == "/repos/acme/demo/tarball/sha-9":
+            return httpx.Response(200, content=archive_bytes)
         return httpx.Response(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -74,7 +82,10 @@ async def test_git_provider_workspace_factory_materializes_credential_free_temp_
         try:
             assert ws_root.exists()
             assert not (ws_root / ".git").exists()
-            assert (ws_root / "app" / "calc.py").read_text(encoding="utf-8") == "x = 1\n"
+            assert "OFFSET" in (ws_root / "app" / "calc.py").read_text(encoding="utf-8")
+            # Unchanged module and unchanged test file are both present in full snapshot
+            assert (ws_root / "app" / "constants.py").read_text(encoding="utf-8") == "OFFSET = 10\n"
+            assert "test_compute" in (ws_root / "tests" / "test_calc.py").read_text(encoding="utf-8")
         finally:
             ws.cleanup()
 

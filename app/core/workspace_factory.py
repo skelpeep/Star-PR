@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import io
+import posixpath
 import shutil
+import tarfile
 import tempfile
 from pathlib import Path
 
 from app.agents.steward import IsolatedWorkspace, WorkspaceSecurityError
 from app.providers.base import GitProvider
+
+DEFAULT_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024  # 50 MiB uncompressed limit
+DEFAULT_MAX_ARCHIVE_FILES = 5_000
+
+
+class WorkspaceMaterializationError(RuntimeError):
+    """Raised when a full repository snapshot cannot be materialized at head_sha."""
 
 
 class EphemeralIsolatedWorkspace(IsolatedWorkspace):
@@ -22,13 +32,155 @@ class EphemeralIsolatedWorkspace(IsolatedWorkspace):
             self._cleaned = True
 
 
+def _detect_single_root_prefix(members: list[tarfile.TarInfo]) -> str | None:
+    """Detect GitHub-style single top-level wrapper folder (e.g. 'owner-repo-sha/')."""
+    top_segments: set[str] = set()
+    for member in members:
+        cleaned = member.name.replace("\\", "/").strip().lstrip("./").lstrip("/")
+        if not cleaned or cleaned == "pax_global_header":
+            continue
+        first_segment = cleaned.split("/", 1)[0]
+        top_segments.add(first_segment)
+        if len(top_segments) > 1:
+            return None
+
+    if len(top_segments) != 1:
+        return None
+    root_seg = next(iter(top_segments))
+    # Only strip if at least one nested path exists underneath that top-level folder
+    has_nested = any(
+        "/" in m.name.replace("\\", "/").strip().lstrip("./").lstrip("/") for m in members
+    )
+    return root_seg if has_nested else None
+
+
+def safe_extract_tarball(
+    archive_bytes: bytes,
+    dest_root: Path,
+    *,
+    max_total_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES,
+    max_files: int = DEFAULT_MAX_ARCHIVE_FILES,
+) -> list[str]:
+    """Safely extract a repository tarball into dest_root with strict security guards.
+
+    Protections:
+      - Rejects symlinks, hard links, devices, and FIFOs.
+      - Rejects absolute paths, '..' path traversal, and resolved path escapes.
+      - Skips any '.git/' metadata entries so no Git config/credentials exist in workspace.
+      - Enforces file count and uncompressed byte-size ceilings against archive bombs.
+    """
+    resolved_root = dest_root.resolve()
+    extracted_files: list[str] = []
+    total_written = 0
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
+            members = tf.getmembers()
+            strip_prefix = _detect_single_root_prefix(members)
+
+            for member in members:
+                raw_name = member.name.replace("\\", "/").strip()
+                if not raw_name or raw_name == "pax_global_header":
+                    continue
+                if raw_name.startswith("/") or (len(raw_name) >= 2 and raw_name[1] == ":"):
+                    raise WorkspaceSecurityError(
+                        f"Archive member has forbidden absolute path: '{member.name}'"
+                    )
+
+                cleaned = raw_name
+                while cleaned.startswith("./"):
+                    cleaned = cleaned[2:]
+                if not cleaned:
+                    continue
+
+                raw_parts = [p for p in cleaned.split("/") if p]
+                if any(p == ".." for p in raw_parts):
+                    raise WorkspaceSecurityError(
+                        f"Archive member contains path traversal ('..'): '{member.name}'"
+                    )
+
+                if strip_prefix is not None:
+                    if cleaned == strip_prefix:
+                        continue
+                    prefix_with_slash = f"{strip_prefix}/"
+                    cleaned = cleaned.removeprefix(prefix_with_slash)
+                    if not cleaned:
+                        continue
+
+                rel_posix = posixpath.normpath(cleaned)
+                if rel_posix in {".", ""}:
+                    continue
+                parts = rel_posix.split("/")
+                if any(p == ".." for p in parts):
+                    raise WorkspaceSecurityError(
+                        f"Archive member escapes root after normalization: '{member.name}'"
+                    )
+                if parts[0] == ".git":
+                    continue
+
+                if member.issym() or member.islnk():
+                    raise WorkspaceSecurityError(
+                        f"Archive member symlink/hardlink is forbidden: '{member.name}'"
+                    )
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise WorkspaceSecurityError(
+                        f"Unsupported non-regular archive entry: '{member.name}'"
+                    )
+
+                if len(extracted_files) >= max_files:
+                    raise WorkspaceSecurityError(
+                        f"Archive exceeds maximum allowed file count ({max_files})"
+                    )
+                if member.size < 0 or total_written + member.size > max_total_bytes:
+                    raise WorkspaceSecurityError(
+                        f"Archive exceeds maximum uncompressed size limit ({max_total_bytes} bytes)"
+                    )
+
+                dest_path = (resolved_root / rel_posix).resolve()
+                try:
+                    dest_path.relative_to(resolved_root)
+                except ValueError as exc:
+                    raise WorkspaceSecurityError(
+                        f"Extracted file escapes workspace root: '{member.name}'"
+                    ) from exc
+
+                src_stream = tf.extractfile(member)
+                if src_stream is None:
+                    continue
+
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                with src_stream, dest_path.open("wb") as out_fp:
+                    while True:
+                        chunk = src_stream.read(65_536)
+                        if not chunk:
+                            break
+                        total_written += len(chunk)
+                        if total_written > max_total_bytes:
+                            raise WorkspaceSecurityError(
+                                f"Archive stream exceeded size limit ({max_total_bytes} bytes)"
+                            )
+                        out_fp.write(chunk)
+
+                extracted_files.append(rel_posix)
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise WorkspaceMaterializationError(
+            f"Failed to extract repository archive: {exc}"
+        ) from exc
+
+    return extracted_files
+
+
 class GitProviderWorkspaceFactory:
-    """Materializes a credential-free ephemeral workspace for a PR head SHA via GitProvider.
+    """Materializes a complete, credential-free repository snapshot at a pinned PR head SHA.
 
     Security boundary:
-      - Always creates a brand-new temp directory (never mounts arbitrary host repo dirs).
+      - Downloads the full repository archive at the exact ``head_sha`` so unchanged modules,
+        tests, and project configs are present for trustworthy verification.
+      - Always extracts into a brand-new ephemeral temp directory (never arbitrary host paths).
       - Contains NO ``.git`` directory and NO push/approve/merge credentials.
-      - Uses safe relative path validation before writing any fetched file.
+      - Rejects symlinks, path traversal, special files, and oversized archives.
     """
 
     def __init__(
@@ -36,10 +188,14 @@ class GitProviderWorkspaceFactory:
         *,
         git_provider: GitProvider,
         max_patch_bytes: int = 65_536,
+        max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES,
+        max_archive_files: int = DEFAULT_MAX_ARCHIVE_FILES,
         base_temp_dir: Path | None = None,
     ) -> None:
         self._git_provider = git_provider
         self._max_patch_bytes = max_patch_bytes
+        self._max_archive_bytes = max_archive_bytes
+        self._max_archive_files = max_archive_files
         self._base_temp_dir = base_temp_dir
 
     async def __call__(
@@ -52,33 +208,21 @@ class GitProviderWorkspaceFactory:
             )
         )
         try:
-            diff = await self._git_provider.get_pr_diff(repo_full_name, pr_number)
-            candidate_files = [
-                f.filename for f in diff.files if f.status != "removed"
-            ]
-            # Include pyproject.toml (if present) so linters/pytest know project settings
-            if "pyproject.toml" not in candidate_files:
-                candidate_files.append("pyproject.toml")
-
-            for rel_path in candidate_files:
-                cleaned = rel_path.replace("\\", "/").strip().lstrip("/")
-                if not cleaned or ".." in cleaned.split("/") or cleaned.startswith(".git/"):
-                    continue
-                content = await self._git_provider.get_file_content(
-                    repo_full_name, cleaned, ref=head_sha
+            archive_bytes = await self._git_provider.download_repo_archive(
+                repo_full_name, head_sha
+            )
+            if not archive_bytes:
+                raise WorkspaceMaterializationError(
+                    f"Unable to download full repository archive for "
+                    f"{repo_full_name}@{head_sha}; refusing to validate partial workspace"
                 )
-                if content is None:
-                    continue
-                dest = (temp_root / cleaned).resolve()
-                try:
-                    dest.relative_to(temp_root.resolve())
-                except ValueError as exc:
-                    raise WorkspaceSecurityError(
-                        f"Materialized file path escapes temp workspace: {rel_path}"
-                    ) from exc
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(content, encoding="utf-8")
 
+            safe_extract_tarball(
+                archive_bytes,
+                temp_root,
+                max_total_bytes=self._max_archive_bytes,
+                max_files=self._max_archive_files,
+            )
             return EphemeralIsolatedWorkspace(
                 temp_root,
                 max_patch_bytes=self._max_patch_bytes,
