@@ -184,6 +184,54 @@ def test_parse_ci_webhook_events() -> None:
         provider.parse_webhook_event(workflow_no_pr, {"X-GitHub-Event": "workflow_run"}) is None
     )
 
+    # Multi-PR check_suite returns normalized events for ALL associated PRs
+    multi_pr_payload = (
+        b'{"action":"completed","repository":{"full_name":"acme/shop"},'
+        b'"check_suite":{"head_sha":"sha-shared","head_branch":"feat/shared","conclusion":"failure",'
+        b'"pull_requests":['
+        b'{"number":19,"base":{"ref":"main","sha":"base-19"},"head":{"ref":"feat/shared","sha":"sha-shared"}},'
+        b'{"number":27,"base":{"ref":"release","sha":"base-27"},"head":{"ref":"feat/shared","sha":"sha-shared"}}'
+        b']}}'
+    )
+    multi_events = provider.parse_webhook_events(
+        multi_pr_payload,
+        {"X-GitHub-Event": "check_suite", "X-GitHub-Delivery": "ci-multi-1"},
+    )
+    assert [e.pr_number for e in multi_events] == [19, 27]
+    assert [e.base_sha for e in multi_events] == ["base-19", "base-27"]
+
+
+async def test_get_ci_status_paginates_and_catches_page2_failure() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/repos/acme/demo/commits/sha-paginated/check-runs"
+        page = int(request.url.params.get("page", "1"))
+        if page == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {"name": f"check-{i}", "status": "completed", "conclusion": "success"}
+                        for i in range(100)
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "check_runs": [
+                    {"name": "security-scan", "status": "completed", "conclusion": "failure"}
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = GitHubProvider(token="ghp_test", http_client=client)
+        status = await provider.get_ci_status("acme/demo", "sha-paginated")
+        assert status.state == "failure"
+        assert status.total_checks == 101
+        assert status.passed_checks == 100
+        assert status.failed_checks == 1
+
 
 async def test_get_ci_status_reviews_and_labels() -> None:
     def handler(request: httpx.Request) -> httpx.Response:

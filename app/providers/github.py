@@ -124,13 +124,21 @@ class GitHubProvider(GitProvider):
     def parse_webhook_event(
         self, payload: bytes, headers: Mapping[str, str]
     ) -> WebhookEvent | None:
-        """Parse GitHub pull_request, check_suite, and workflow_run webhook events."""
+        """Parse the primary GitHub pull_request, check_suite, or workflow_run event."""
+        events = self.parse_webhook_events(payload, headers)
+        return events[0] if events else None
+
+    def parse_webhook_events(
+        self, payload: bytes, headers: Mapping[str, str]
+    ) -> list[WebhookEvent]:
+        """Parse all normalized events from a GitHub webhook (supports multi-PR CI events)."""
         event_type = (_get_header_ci(headers, "X-GitHub-Event") or "").strip()
         if event_type == "pull_request":
-            return self._parse_pull_request_event(payload, headers)
+            pr_event = self._parse_pull_request_event(payload, headers)
+            return [pr_event] if pr_event is not None else []
         if event_type in SUPPORTED_CI_EVENTS:
-            return self._parse_ci_event(event_type, payload, headers)
-        return None
+            return self._parse_ci_events(event_type, payload, headers)
+        return []
 
     def _parse_pull_request_event(
         self, payload: bytes, headers: Mapping[str, str]
@@ -178,13 +186,13 @@ class GitHubProvider(GitProvider):
             raw_payload=data,
         )
 
-    def _parse_ci_event(
+    def _parse_ci_events(
         self, event_type: str, payload: bytes, headers: Mapping[str, str]
-    ) -> WebhookEvent | None:
+    ) -> list[WebhookEvent]:
         data: dict[str, Any] = json.loads(payload.decode("utf-8"))
         action = str(data.get("action", "")).strip()
         if action != "completed":
-            return None
+            return []
 
         container = data.get(event_type)
         repo = data.get("repository")
@@ -199,37 +207,52 @@ class GitHubProvider(GitProvider):
 
         pull_requests = container.get("pull_requests") or []
         if not pull_requests or not isinstance(pull_requests, list):
-            return None
-
-        first_pr = pull_requests[0]
-        if not isinstance(first_pr, dict) or "number" not in first_pr:
-            return None
+            return []
 
         repo_full_name = str(repo.get("full_name", "")).strip()
-        head_obj = first_pr.get("head") or {}
-        base_obj = first_pr.get("base") or {}
-        head_sha = str(container.get("head_sha") or head_obj.get("sha") or "").strip()
-        if not repo_full_name or not head_sha:
-            raise ValueError(f"Invalid GitHub {event_type} payload: missing repo or head_sha")
-
-        raw_base_sha = str(base_obj.get("sha", "")).strip()
+        container_head_sha = str(container.get("head_sha") or "").strip()
+        delivery_id = _get_header_ci(headers, "X-GitHub-Delivery")
         conclusion = container.get("conclusion")
-        return WebhookEvent(
-            provider=self.provider_name,
-            delivery_id=_get_header_ci(headers, "X-GitHub-Delivery"),
-            event_type=event_type,
-            action=action,
-            repo_full_name=repo_full_name,
-            pr_number=int(first_pr["number"]),
-            head_sha=head_sha,
-            base_branch=str(base_obj.get("ref", "main")),
-            base_sha=raw_base_sha or None,
-            head_branch=str(container.get("head_branch") or head_obj.get("ref") or ""),
-            title=str(container.get("display_title") or container.get("name") or ""),
-            author=str((data.get("sender") or {}).get("login", "")),
-            ci_conclusion=str(conclusion) if conclusion is not None else None,
-            raw_payload=data,
-        )
+        conclusion_str = str(conclusion) if conclusion is not None else None
+        author = str((data.get("sender") or {}).get("login", ""))
+        title = str(container.get("display_title") or container.get("name") or "")
+
+        events: list[WebhookEvent] = []
+        seen_prs: set[int] = set()
+        for pr_item in pull_requests:
+            if not isinstance(pr_item, dict) or "number" not in pr_item:
+                continue
+            pr_number = int(pr_item["number"])
+            if pr_number in seen_prs:
+                continue
+            seen_prs.add(pr_number)
+
+            head_obj = pr_item.get("head") or {}
+            base_obj = pr_item.get("base") or {}
+            head_sha = container_head_sha or str(head_obj.get("sha") or "").strip()
+            if not repo_full_name or not head_sha:
+                raise ValueError(f"Invalid GitHub {event_type} payload: missing repo or head_sha")
+
+            raw_base_sha = str(base_obj.get("sha", "")).strip()
+            events.append(
+                WebhookEvent(
+                    provider=self.provider_name,
+                    delivery_id=delivery_id,
+                    event_type=event_type,
+                    action=action,
+                    repo_full_name=repo_full_name,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    base_branch=str(base_obj.get("ref", "main")),
+                    base_sha=raw_base_sha or None,
+                    head_branch=str(container.get("head_branch") or head_obj.get("ref") or ""),
+                    title=title,
+                    author=author,
+                    ci_conclusion=conclusion_str,
+                    raw_payload=data,
+                )
+            )
+        return events
 
     async def get_pr_diff(self, repo_full_name: str, pr_number: int) -> PRDiff:
         """Fetch PR metadata, unified diff text, and changed files list from GitHub."""
@@ -328,17 +351,30 @@ class GitHubProvider(GitProvider):
         return str(content_raw)
 
     async def get_ci_status(self, repo_full_name: str, ref: str) -> CIStatus:
-        """Fetch and aggregate GitHub Check Runs for a commit ref."""
-        resp = await self._client.get(
-            self._build_url(f"/repos/{repo_full_name}/commits/{ref}/check-runs"),
-            headers=self._request_headers(),
-        )
-        if resp.status_code == 404:
-            return CIStatus(state="unknown")
-        self._raise_for_error(resp)
+        """Fetch and aggregate ALL paginated GitHub Check Runs for a commit ref."""
+        raw_runs: list[dict[str, Any]] = []
+        page = 1
+        per_page = 100
 
-        payload: dict[str, Any] = resp.json()
-        raw_runs: list[dict[str, Any]] = payload.get("check_runs") or []
+        while True:
+            resp = await self._client.get(
+                self._build_url(f"/repos/{repo_full_name}/commits/{ref}/check-runs"),
+                params={"per_page": per_page, "page": page},
+                headers=self._request_headers(),
+            )
+            if resp.status_code == 404:
+                if page == 1:
+                    return CIStatus(state="unknown")
+                break
+            self._raise_for_error(resp)
+
+            payload: dict[str, Any] = resp.json()
+            batch: list[dict[str, Any]] = payload.get("check_runs") or []
+            raw_runs.extend(batch)
+            if len(batch) < per_page:
+                break
+            page += 1
+
         if not raw_runs:
             return CIStatus(state="unknown")
 

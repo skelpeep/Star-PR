@@ -69,6 +69,7 @@ class EvalSummaryReport(BaseModel):
     """Aggregate offline backtest metrics report."""
 
     dataset_name: str
+    eval_mode: Literal["offline_mock", "live_llm"] = "offline_mock"
     total_prs: int
     risk_accuracy: float
     decision_accuracy: float
@@ -254,9 +255,13 @@ async def run_offline_eval(
         )
 
     total = len(results)
+    eval_mode: Literal["offline_mock", "live_llm"] = (
+        "offline_mock" if llm_router is None else "live_llm"
+    )
     if total == 0:
         return EvalSummaryReport(
             dataset_name=dataset_name,
+            eval_mode=eval_mode,
             total_prs=0,
             risk_accuracy=0.0,
             decision_accuracy=0.0,
@@ -291,6 +296,7 @@ async def run_offline_eval(
 
     return EvalSummaryReport(
         dataset_name=dataset_name,
+        eval_mode=eval_mode,
         total_prs=total,
         risk_accuracy=round(risk_accuracy, 4),
         decision_accuracy=round(decision_accuracy, 4),
@@ -307,9 +313,15 @@ async def run_offline_eval(
 
 def render_eval_markdown(report: EvalSummaryReport) -> str:
     """Format an EvalSummaryReport into a readable Markdown report."""
+    mode_disclaimer = (
+        "offline_mock (deterministic rule & pipeline self-consistency check; not live LLM accuracy)"
+        if report.eval_mode == "offline_mock"
+        else "live_llm"
+    )
     lines = [
         f"# MergeGate Offline Evaluation Report (`{report.dataset_name}`)",
         "",
+        f"- **Evaluation Mode:** `{mode_disclaimer}`",
         f"- **Total PRs:** {report.total_prs}",
         f"- **Risk Classification Accuracy:** {report.risk_accuracy * 100:.1f}%",
         f"- **Decision Accuracy:** {report.decision_accuracy * 100:.1f}%",

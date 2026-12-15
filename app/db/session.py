@@ -6,7 +6,7 @@ from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.db.models import Base
+from app.db.migrations import run_migrations
 
 
 def create_db_engine(database_url: str, *, echo: bool = False) -> Engine:
@@ -38,8 +38,8 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
 
 
 def init_db(engine: Engine) -> None:
-    """Create all database tables if they do not exist."""
-    Base.metadata.create_all(bind=engine)
+    """Create tables and apply pending versioned schema migrations idempotently."""
+    run_migrations(engine)
 
 
 def get_db_session(session_factory: sessionmaker[Session]) -> Generator[Session, None, None]:

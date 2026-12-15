@@ -17,6 +17,8 @@ ISOLATED_MODULES: tuple[str, ...] = (
     "app.core.review_pipeline",
     "app.core.steward_service",
     "app.core.state_machine",
+    "app.core.workspace_factory",
+    "app.db.migrations",
     "app.policy.engine",
     "evals.runner",
 )

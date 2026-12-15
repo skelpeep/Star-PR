@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -15,7 +15,9 @@ from app.agents.steward import StewardAgent
 from app.config import Settings, get_settings
 from app.core.llm_router import LLMRouter
 from app.core.review_pipeline import ReadOnlyReviewPipeline
+from app.core.sandbox import SandboxConfig, SandboxRunner
 from app.core.state_machine import TERMINAL_STATUSES, PRStateMachine, WorkspaceFactory
+from app.core.workspace_factory import GitProviderWorkspaceFactory
 from app.db.models import AuditLog, PRRun, PRRunStatus
 from app.db.session import create_db_engine, create_session_factory, init_db
 from app.logging import bind_pr_run_id, clear_log_context, configure_logging, get_logger
@@ -40,6 +42,7 @@ class WebhookAckResponse(BaseModel):
 
     status: Literal["accepted", "duplicate", "ignored"]
     pr_run_id: str | None = None
+    pr_run_ids: list[str] = Field(default_factory=list)
     repo_full_name: str | None = None
     pr_number: int | None = None
     head_sha: str | None = None
@@ -120,6 +123,7 @@ def create_app(
     policy_engine: PolicyEngine | None = None,
     reviewer_agent: ReviewerAgent | None = None,
     approver_agent: ApproverAgent | None = None,
+    sandbox_runner: SandboxRunner | None = None,
     steward_agent: StewardAgent | None = None,
     workspace_factory: WorkspaceFactory | None = None,
     auto_run_pipeline: bool = True,
@@ -127,7 +131,7 @@ def create_app(
     use_approver_llm: bool = True,
     orchestrator_mode: Literal["state_machine", "read_only"] = "state_machine",
 ) -> FastAPI:
-    """Create and wire the MergeGate FastAPI application with injectable dependencies."""
+    """Create and wire the MergeGate FastAPI application with full default Steward wiring."""
     app_settings = settings or get_settings()
     configure_logging(app_settings.log_level)
 
@@ -138,6 +142,17 @@ def create_app(
     p_engine = policy_engine or PolicyEngine(llm_router=router)
     reviewer = reviewer_agent or ReviewerAgent(llm_router=router)
     approver = approver_agent or ApproverAgent(llm_router=router)
+    sandbox = sandbox_runner or SandboxRunner(config=SandboxConfig())
+    steward = steward_agent or StewardAgent(
+        llm_router=router,
+        sandbox_runner=sandbox,
+        enforce_forbid_test_deletion=app_settings.enforce_forbid_test_deletion,
+        max_steps_per_attempt=app_settings.steward_max_steps_per_attempt,
+    )
+    ws_factory: WorkspaceFactory = workspace_factory or GitProviderWorkspaceFactory(
+        git_provider=provider,
+        max_patch_bytes=app_settings.steward_max_patch_bytes,
+    )
 
     review_pipeline = ReadOnlyReviewPipeline(
         session_factory=session_factory,
@@ -152,8 +167,8 @@ def create_app(
         policy_engine=p_engine,
         reviewer_agent=reviewer,
         approver_agent=approver,
-        steward_agent=steward_agent,
-        workspace_factory=workspace_factory,
+        steward_agent=steward,
+        workspace_factory=ws_factory,
         use_semantic_classifier=use_semantic_classifier,
         use_approver_llm=use_approver_llm,
     )
@@ -166,7 +181,7 @@ def create_app(
 
     app = FastAPI(
         title=app_settings.app_name,
-        version="0.4.0",
+        version="0.4.1",
         lifespan=lifespan,
     )
     app.state.settings = app_settings
@@ -177,6 +192,9 @@ def create_app(
     app.state.policy_engine = p_engine
     app.state.reviewer_agent = reviewer
     app.state.approver_agent = approver
+    app.state.sandbox_runner = sandbox
+    app.state.steward_agent = steward
+    app.state.workspace_factory = ws_factory
     app.state.review_pipeline = review_pipeline
     app.state.state_machine = state_machine
 
@@ -188,59 +206,26 @@ def create_app(
         else:
             background_tasks.add_task(state_machine.execute, run_id)
 
-    @app.get("/health", response_model=HealthResponse)
-    async def health() -> HealthResponse:
-        return HealthResponse(
-            app_name=app_settings.app_name,
-            provider=provider.provider_name,
-            default_mode=app_settings.default_mode,
-        )
-
-    @app.post(
-        "/webhooks/github",
-        response_model=WebhookAckResponse,
-        status_code=status.HTTP_202_ACCEPTED,
-    )
-    async def github_webhook(
-        request: Request,
+    def _ingest_single_event(
+        event: WebhookEvent,
         background_tasks: BackgroundTasks,
+        *,
+        allow_shared_delivery_id: bool,
     ) -> WebhookAckResponse:
-        clear_log_context()
-        raw_body = await request.body()
-        headers = dict(request.headers.items())
-
-        if not provider.verify_webhook_signature(raw_body, headers):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid webhook signature",
-            )
-
-        try:
-            event = provider.parse_webhook_event(raw_body, headers)
-        except (ValueError, TypeError, KeyError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(exc),
-            ) from exc
-
-        if event is None:
-            return WebhookAckResponse(
-                status="ignored",
-                reason="unsupported_event_or_action",
-            )
-
         with session_factory() as session:
-            by_delivery = _find_by_delivery(session, event.delivery_id)
-            if by_delivery is not None:
-                bind_pr_run_id(by_delivery.id)
-                return WebhookAckResponse(
-                    status="duplicate",
-                    pr_run_id=by_delivery.id,
-                    repo_full_name=by_delivery.repo_full_name,
-                    pr_number=by_delivery.pr_number,
-                    head_sha=by_delivery.head_sha,
-                    mode=by_delivery.mode,
-                )
+            if not allow_shared_delivery_id:
+                by_delivery = _find_by_delivery(session, event.delivery_id)
+                if by_delivery is not None:
+                    bind_pr_run_id(by_delivery.id)
+                    return WebhookAckResponse(
+                        status="duplicate",
+                        pr_run_id=by_delivery.id,
+                        pr_run_ids=[by_delivery.id],
+                        repo_full_name=by_delivery.repo_full_name,
+                        pr_number=by_delivery.pr_number,
+                        head_sha=by_delivery.head_sha,
+                        mode=by_delivery.mode,
+                    )
 
             existing = _find_by_commit(session, event)
             if existing is not None:
@@ -252,6 +237,7 @@ def create_app(
                         return WebhookAckResponse(
                             status="duplicate",
                             pr_run_id=existing.id,
+                            pr_run_ids=[existing.id],
                             repo_full_name=existing.repo_full_name,
                             pr_number=existing.pr_number,
                             head_sha=existing.head_sha,
@@ -284,6 +270,7 @@ def create_app(
                         return WebhookAckResponse(
                             status="accepted",
                             pr_run_id=existing.id,
+                            pr_run_ids=[existing.id],
                             repo_full_name=existing.repo_full_name,
                             pr_number=existing.pr_number,
                             head_sha=existing.head_sha,
@@ -292,6 +279,7 @@ def create_app(
                     return WebhookAckResponse(
                         status="duplicate",
                         pr_run_id=existing.id,
+                        pr_run_ids=[existing.id],
                         repo_full_name=existing.repo_full_name,
                         pr_number=existing.pr_number,
                         head_sha=existing.head_sha,
@@ -309,12 +297,18 @@ def create_app(
                 return WebhookAckResponse(
                     status="duplicate",
                     pr_run_id=existing.id,
+                    pr_run_ids=[existing.id],
                     repo_full_name=existing.repo_full_name,
                     pr_number=existing.pr_number,
                     head_sha=existing.head_sha,
                     mode=existing.mode,
                 )
 
+            scoped_delivery = (
+                f"{event.delivery_id}#pr{event.pr_number}"
+                if (allow_shared_delivery_id and event.delivery_id)
+                else event.delivery_id
+            )
             pr_run = PRRun(
                 provider=event.provider,
                 repo_full_name=event.repo_full_name,
@@ -325,7 +319,7 @@ def create_app(
                 head_branch=event.head_branch,
                 title=event.title,
                 author=event.author,
-                delivery_id=event.delivery_id,
+                delivery_id=scoped_delivery,
                 mode=app_settings.default_mode,
                 status=PRRunStatus.RECEIVED.value,
             )
@@ -362,14 +356,80 @@ def create_app(
             )
 
         _schedule_run(background_tasks, pr_run_id)
-
         return WebhookAckResponse(
             status="accepted",
             pr_run_id=pr_run_id,
+            pr_run_ids=[pr_run_id],
             repo_full_name=event.repo_full_name,
             pr_number=event.pr_number,
             head_sha=event.head_sha,
             mode=app_settings.default_mode,
+        )
+
+    @app.get("/health", response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        return HealthResponse(
+            app_name=app_settings.app_name,
+            provider=provider.provider_name,
+            default_mode=app_settings.default_mode,
+        )
+
+    @app.post(
+        "/webhooks/github",
+        response_model=WebhookAckResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def github_webhook(
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> WebhookAckResponse:
+        clear_log_context()
+        raw_body = await request.body()
+        headers = dict(request.headers.items())
+
+        if not provider.verify_webhook_signature(raw_body, headers):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid webhook signature",
+            )
+
+        try:
+            events = provider.parse_webhook_events(raw_body, headers)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        if not events:
+            return WebhookAckResponse(
+                status="ignored",
+                reason="unsupported_event_or_action",
+            )
+
+        multi = len(events) > 1
+        acks = [
+            _ingest_single_event(ev, background_tasks, allow_shared_delivery_id=multi)
+            for ev in events
+        ]
+        if len(acks) == 1:
+            return acks[0]
+
+        accepted_ids = [a.pr_run_id for a in acks if a.status == "accepted" and a.pr_run_id]
+        all_ids = [a.pr_run_id for a in acks if a.pr_run_id]
+        overall_status: Literal["accepted", "duplicate", "ignored"] = (
+            "accepted" if accepted_ids else "duplicate"
+        )
+        first = acks[0]
+        return WebhookAckResponse(
+            status=overall_status,
+            pr_run_id=all_ids[0] if all_ids else None,
+            pr_run_ids=all_ids,
+            repo_full_name=first.repo_full_name,
+            pr_number=first.pr_number,
+            head_sha=first.head_sha,
+            mode=first.mode,
+            reason=first.reason if overall_status == "duplicate" else None,
         )
 
     @app.get("/api/v1/runs/{pr_run_id}", response_model=PRRunDetailResponse)

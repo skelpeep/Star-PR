@@ -105,6 +105,13 @@ class GitProvider(ABC):
     ) -> WebhookEvent | None:
         """Parse and normalize a supported PR/CI webhook event, or return None if ignored."""
 
+    def parse_webhook_events(
+        self, payload: bytes, headers: Mapping[str, str]
+    ) -> list[WebhookEvent]:
+        """Parse all normalized events from a webhook payload (supports multi-PR CI events)."""
+        event = self.parse_webhook_event(payload, headers)
+        return [event] if event is not None else []
+
     @abstractmethod
     async def get_pr_diff(self, repo_full_name: str, pr_number: int) -> PRDiff:
         """Fetch raw unified diff and changed file list for a pull request."""

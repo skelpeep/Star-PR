@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import inspect
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agents.approver import (
@@ -25,7 +28,9 @@ TERMINAL_STATUSES: frozenset[str] = frozenset(
     {PRRunStatus.COMPLETED.value, PRRunStatus.ESCALATE_TO_HUMAN.value}
 )
 
-WorkspaceFactory = Callable[[str, int, str], IsolatedWorkspace]
+WorkspaceFactory = Callable[
+    [str, int, str], IsolatedWorkspace | Awaitable[IsolatedWorkspace]
+]
 
 
 class StateMachineResult(BaseModel):
@@ -35,6 +40,7 @@ class StateMachineResult(BaseModel):
     status: PRRunStatus
     mode: str
     skipped: bool = False
+    recovered_from_failed: bool = False
     policy_result: PolicyEvaluationResult | None = None
     ci_status: CIStatus | None = None
     review_report: ReviewReport | None = None
@@ -45,11 +51,53 @@ class StateMachineResult(BaseModel):
     applied_labels: list[str] = []
 
 
+def _render_steward_escalation_markdown(
+    *,
+    pr_run_id: str,
+    mode: str,
+    risk_level: str,
+    steward_outcome: StewardOutcome,
+    total_tokens: int,
+    total_cost_usd: float,
+) -> str:
+    """Render deterministic human-escalation notification when Steward halts early."""
+    lines = [
+        "## MergeGate Human Escalation (PR Steward Halted)",
+        "",
+        "- **Decision:** `ESCALATE_TO_HUMAN`",
+        f"- **Mode:** `{mode}`",
+        f"- **Risk Level:** `{risk_level}`",
+        f"- **Escalation Reason:** `{steward_outcome.escalation_reason or 'steward_halted'}`",
+        f"- **Steward Attempts Used:** `{steward_outcome.attempts_used}`",
+        "",
+        "### Summary",
+        steward_outcome.summary,
+    ]
+    if steward_outcome.guardrail_result and not steward_outcome.guardrail_result.passed:
+        lines.extend(["", "### Guardrail Violations (Patch Discarded)"])
+        for v in steward_outcome.guardrail_result.violations:
+            lines.append(f"- `{v.category}` / `{v.rule_id}` in `{v.file}`: {v.reason}")
+    lines.extend(
+        [
+            "",
+            "### Required Action (@CodeOwner)",
+            "- [ ] Review the escalation details and audit trail before approving or merging.",
+            "",
+            "---",
+            (
+                f"*Run ID: `{pr_run_id}` | Total Tokens: `{total_tokens}` | "
+                f"Est. Cost: `${total_cost_usd:.6f}`*"
+            ),
+        ]
+    )
+    return "\n".join(lines)
+
+
 class PRStateMachine:
-    """End-to-end PR lifecycle state machine with strict separation of duties & circuit breakers.
+    """End-to-end PR lifecycle state machine with idempotent actions, locks, and recovery.
 
     Flow:
-        RECEIVED -> POLICY_EVAL -> REVIEWING -> [STEWARD_FIXING -> REVIEWING]
+        RECEIVED -> POLICY_EVAL -> REVIEWING -> [STEWARD_FIXING -> REVIEWING | ESCALATE_TO_HUMAN]
         -> DECIDING -> COMPLETED | ESCALATE_TO_HUMAN | FAILED
     """
 
@@ -77,9 +125,221 @@ class PRStateMachine:
         self._verify_commands = verify_commands or [["pytest", "-q"]]
         self._use_semantic_classifier = use_semantic_classifier
         self._use_approver_llm = use_approver_llm
+        self._run_locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, pr_run_id: str) -> asyncio.Lock:
+        lock = self._run_locks.get(pr_run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._run_locks[pr_run_id] = lock
+        return lock
+
+    def _find_succeeded_action(self, pr_run_id: str, action_key: str) -> dict[str, Any] | None:
+        with self._session_factory() as session:
+            audits = session.scalars(
+                select(AuditLog).where(
+                    AuditLog.pr_run_id == pr_run_id,
+                    AuditLog.action == "external_action_succeeded",
+                )
+            ).all()
+            for entry in audits:
+                details = entry.details or {}
+                if details.get("action_key") == action_key:
+                    return details
+        return None
+
+    async def _execute_idempotent_action(
+        self,
+        *,
+        pr_run_id: str,
+        mode: str,
+        risk_level: str | None,
+        decision: str | None,
+        action_key: str,
+        action_type: str,
+        fn: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Run a remote Git provider side effect at most once per action_key across retries."""
+        previous = self._find_succeeded_action(pr_run_id, action_key)
+        if previous is not None:
+            return previous
+
+        with self._session_factory() as session:
+            session.add(
+                AuditLog(
+                    pr_run_id=pr_run_id,
+                    actor="state_machine",
+                    action="external_action_started",
+                    mode=mode,
+                    risk_level=risk_level,
+                    decision=decision,
+                    details={"action_key": action_key, "action_type": action_type},
+                )
+            )
+            session.commit()
+
+        result_payload = await fn()
+        succeeded_details = {
+            "action_key": action_key,
+            "action_type": action_type,
+            **result_payload,
+        }
+        with self._session_factory() as session:
+            session.add(
+                AuditLog(
+                    pr_run_id=pr_run_id,
+                    actor="state_machine",
+                    action="external_action_succeeded",
+                    mode=mode,
+                    risk_level=risk_level,
+                    decision=decision,
+                    details=succeeded_details,
+                )
+            )
+            session.commit()
+        return succeeded_details
+
+    async def _dispatch_decision_actions(
+        self,
+        *,
+        pr_run_id: str,
+        repo_full_name: str,
+        pr_number: int,
+        mode: str,
+        risk_level: str,
+        decision: ApprovalDecision,
+        summary_markdown: str,
+    ) -> tuple[str | None, str | None, list[str], str]:
+        """Apply observe/enforce GitHub actions idempotently and return remote IDs."""
+        comment_id: str | None = None
+        review_action_id: str | None = None
+        applied_labels: list[str] = []
+
+        if mode == "observe":
+            key = f"{pr_run_id}:observe_comment:{decision.decision}"
+            body = f"{summary_markdown}\n<!-- mergegate:idempotency-key:{key} -->"
+            res = await self._execute_idempotent_action(
+                pr_run_id=pr_run_id,
+                mode=mode,
+                risk_level=risk_level,
+                decision=decision.decision,
+                action_key=key,
+                action_type="post_comment",
+                fn=lambda: self._post_comment_dict(repo_full_name, pr_number, body),
+            )
+            comment_id = str(res.get("remote_id", "")) or None
+            action_audit = "observe_comment_posted"
+        else:
+            if decision.decision == "AUTO_APPROVE":
+                key = f"{pr_run_id}:enforce_approve"
+                body = f"{summary_markdown}\n<!-- mergegate:idempotency-key:{key} -->"
+                res = await self._execute_idempotent_action(
+                    pr_run_id=pr_run_id,
+                    mode=mode,
+                    risk_level=risk_level,
+                    decision=decision.decision,
+                    action_key=key,
+                    action_type="approve_pr",
+                    fn=lambda: self._approve_pr_dict(repo_full_name, pr_number, body),
+                )
+                review_action_id = str(res.get("remote_id", "")) or None
+                action_audit = "enforce_pr_approved"
+            elif decision.decision == "REQUEST_CHANGES":
+                key = f"{pr_run_id}:enforce_request_changes"
+                body = f"{summary_markdown}\n<!-- mergegate:idempotency-key:{key} -->"
+                res = await self._execute_idempotent_action(
+                    pr_run_id=pr_run_id,
+                    mode=mode,
+                    risk_level=risk_level,
+                    decision=decision.decision,
+                    action_key=key,
+                    action_type="request_changes",
+                    fn=lambda: self._request_changes_dict(repo_full_name, pr_number, body),
+                )
+                review_action_id = str(res.get("remote_id", "")) or None
+                action_audit = "enforce_changes_requested"
+            else:
+                key = f"{pr_run_id}:enforce_escalate_comment"
+                body = f"{summary_markdown}\n<!-- mergegate:idempotency-key:{key} -->"
+                res = await self._execute_idempotent_action(
+                    pr_run_id=pr_run_id,
+                    mode=mode,
+                    risk_level=risk_level,
+                    decision=decision.decision,
+                    action_key=key,
+                    action_type="post_comment",
+                    fn=lambda: self._post_comment_dict(repo_full_name, pr_number, body),
+                )
+                comment_id = str(res.get("remote_id", "")) or None
+                action_audit = "enforce_escalated_to_human"
+
+            if decision.recommended_labels:
+                label_key = f"{pr_run_id}:labels:{','.join(sorted(decision.recommended_labels))}"
+                lbl_res = await self._execute_idempotent_action(
+                    pr_run_id=pr_run_id,
+                    mode=mode,
+                    risk_level=risk_level,
+                    decision=decision.decision,
+                    action_key=label_key,
+                    action_type="add_labels",
+                    fn=lambda: self._add_labels_dict(
+                        repo_full_name, pr_number, decision.recommended_labels
+                    ),
+                )
+                applied_labels = list(lbl_res.get("labels", decision.recommended_labels))
+
+        return comment_id, review_action_id, applied_labels, action_audit
+
+    async def _post_comment_dict(
+        self, repo_full_name: str, pr_number: int, body: str
+    ) -> dict[str, Any]:
+        c = await self._git_provider.post_comment(repo_full_name, pr_number, body)
+        return {"remote_id": c.id, "url": c.url}
+
+    async def _approve_pr_dict(
+        self, repo_full_name: str, pr_number: int, body: str
+    ) -> dict[str, Any]:
+        r = await self._git_provider.approve_pr(repo_full_name, pr_number, body)
+        return {"remote_id": r.id, "state": r.state, "url": r.url}
+
+    async def _request_changes_dict(
+        self, repo_full_name: str, pr_number: int, body: str
+    ) -> dict[str, Any]:
+        r = await self._git_provider.request_changes(repo_full_name, pr_number, body)
+        return {"remote_id": r.id, "state": r.state, "url": r.url}
+
+    async def _add_labels_dict(
+        self, repo_full_name: str, pr_number: int, labels: list[str]
+    ) -> dict[str, Any]:
+        applied = await self._git_provider.add_labels(repo_full_name, pr_number, labels)
+        return {"labels": applied}
+
+    def _load_persisted_decision_for_recovery(
+        self, pr_run_id: str
+    ) -> tuple[ApprovalDecision, str] | None:
+        """If a FAILED run already completed DECIDING, recover the decision & markdown."""
+        with self._session_factory() as session:
+            audits = session.scalars(
+                select(AuditLog)
+                .where(
+                    AuditLog.pr_run_id == pr_run_id,
+                    AuditLog.action == "decision_made",
+                )
+                .order_by(AuditLog.created_at.desc())
+            ).all()
+            if not audits or not audits[0].details:
+                return None
+            details = audits[0].details
+            decision = ApprovalDecision.model_validate(details["decision_payload"])
+            summary_md = str(details.get("summary_markdown") or decision.summary)
+            return decision, summary_md
 
     async def execute(self, pr_run_id: str) -> StateMachineResult:
-        """Execute the full governance state machine for a persisted PRRun."""
+        """Execute (or recover) the full governance state machine under a per-run execution lock."""
+        async with self._lock_for(pr_run_id):
+            return await self._execute_locked(pr_run_id)
+
+    async def _execute_locked(self, pr_run_id: str) -> StateMachineResult:
         bind_pr_run_id(pr_run_id)
         logger = get_logger("mergegate.state_machine", pr_run_id=pr_run_id)
 
@@ -96,11 +356,81 @@ class PRStateMachine:
                     skipped=True,
                 )
 
+            was_failed = run.status == PRRunStatus.FAILED.value
             repo_full_name = run.repo_full_name
             pr_number = run.pr_number
             head_sha = run.head_sha
             trusted_policy_ref = run.base_sha or run.base_branch
             pr_title = run.title
+            persisted_mode = run.mode
+            persisted_risk = run.risk_level or "HIGH"
+
+        # Recovery-oriented retry: if FAILED occurred after DECIDING, resume only pending external actions
+        if was_failed:
+            recovered = self._load_persisted_decision_for_recovery(pr_run_id)
+            if recovered is not None:
+                decision, summary_md = recovered
+                logger.info(
+                    "state_machine_recovering_from_failed_decision",
+                    decision=decision.decision,
+                    mode=persisted_mode,
+                )
+                try:
+                    comment_id, review_action_id, applied_labels, action_audit = (
+                        await self._dispatch_decision_actions(
+                            pr_run_id=pr_run_id,
+                            repo_full_name=repo_full_name,
+                            pr_number=pr_number,
+                            mode=persisted_mode,
+                            risk_level=persisted_risk,
+                            decision=decision,
+                            summary_markdown=summary_md,
+                        )
+                    )
+                    final_status = (
+                        PRRunStatus.ESCALATE_TO_HUMAN
+                        if decision.decision == "ESCALATE_TO_HUMAN"
+                        else PRRunStatus.COMPLETED
+                    )
+                    with self._session_factory() as session:
+                        run = session.get(PRRun, pr_run_id)
+                        assert run is not None
+                        run.status = final_status.value
+                        session.add(
+                            AuditLog(
+                                pr_run_id=pr_run_id,
+                                actor="state_machine",
+                                action=action_audit,
+                                mode=persisted_mode,
+                                risk_level=persisted_risk,
+                                decision=decision.decision,
+                                details={
+                                    "recovered_from_failed": True,
+                                    "comment_id": comment_id,
+                                    "review_action_id": review_action_id,
+                                    "applied_labels": applied_labels,
+                                    "final_status": final_status.value,
+                                },
+                            )
+                        )
+                        session.commit()
+                    return StateMachineResult(
+                        pr_run_id=pr_run_id,
+                        status=final_status,
+                        mode=persisted_mode,
+                        recovered_from_failed=True,
+                        decision=decision,
+                        comment_id=comment_id,
+                        review_action_id=review_action_id,
+                        applied_labels=applied_labels,
+                    )
+                except Exception as exc:
+                    self._mark_failed(pr_run_id, str(exc))
+                    raise
+
+        with self._session_factory() as session:
+            run = session.get(PRRun, pr_run_id)
+            assert run is not None
             run.status = PRRunStatus.POLICY_EVAL.value
             session.commit()
 
@@ -223,28 +553,119 @@ class PRStateMachine:
                     session.commit()
 
                 sandbox_events: list[tuple[str, dict[str, Any]]] = []
-                workspace = self._workspace_factory(repo_full_name, pr_number, head_sha)
-                fixable_issues = [i for i in review_report.issues if i.auto_fixable]
-                steward_outcome = await self._steward.fix(
-                    workspace=workspace,
-                    policy=policy,
-                    issues=fixable_issues,
-                    verify_commands=self._verify_commands,
-                    pr_run_id=pr_run_id,
-                    initial_used_tokens=used_tokens,
-                    audit_callback=lambda name, payload: sandbox_events.append((name, payload)),
+                ws_maybe = self._workspace_factory(repo_full_name, pr_number, head_sha)
+                workspace = (
+                    await ws_maybe if inspect.isawaitable(ws_maybe) else ws_maybe
                 )
+                try:
+                    fixable_issues = [i for i in review_report.issues if i.auto_fixable]
+                    steward_outcome = await self._steward.fix(
+                        workspace=workspace,
+                        policy=policy,
+                        issues=fixable_issues,
+                        verify_commands=self._verify_commands,
+                        pr_run_id=pr_run_id,
+                        initial_used_tokens=used_tokens,
+                        audit_callback=lambda name, payload: sandbox_events.append((name, payload)),
+                    )
+                finally:
+                    cleanup_fn = getattr(workspace, "cleanup", None)
+                    if callable(cleanup_fn):
+                        cleanup_fn()
+
                 used_tokens += (
                     steward_outcome.total_prompt_tokens + steward_outcome.total_completion_tokens
                 )
 
-                self._persist_steward_results(
-                    pr_run_id=pr_run_id,
-                    mode=policy.mode,
-                    risk_level=policy_result.final_risk.value,
-                    steward_outcome=steward_outcome,
-                    sandbox_events=sandbox_events,
+                total_tokens_after_steward, total_cost_after_steward = (
+                    self._persist_steward_results(
+                        pr_run_id=pr_run_id,
+                        mode=policy.mode,
+                        risk_level=policy_result.final_risk.value,
+                        steward_outcome=steward_outcome,
+                        sandbox_events=sandbox_events,
+                    )
                 )
+
+                # Immediate termination on Steward escalation: DO NOT enter DECIDING / ApproverAgent
+                if steward_outcome.status == "ESCALATE_TO_HUMAN":
+                    esc_md = _render_steward_escalation_markdown(
+                        pr_run_id=pr_run_id,
+                        mode=policy.mode,
+                        risk_level=policy_result.final_risk.value,
+                        steward_outcome=steward_outcome,
+                        total_tokens=total_tokens_after_steward,
+                        total_cost_usd=total_cost_after_steward,
+                    )
+                    esc_key = f"{pr_run_id}:steward_escalation_comment"
+                    esc_res = await self._execute_idempotent_action(
+                        pr_run_id=pr_run_id,
+                        mode=policy.mode,
+                        risk_level=policy_result.final_risk.value,
+                        decision="ESCALATE_TO_HUMAN",
+                        action_key=esc_key,
+                        action_type="post_comment",
+                        fn=lambda: self._post_comment_dict(
+                            repo_full_name,
+                            pr_number,
+                            f"{esc_md}\n<!-- mergegate:idempotency-key:{esc_key} -->",
+                        ),
+                    )
+                    esc_labels: list[str] = []
+                    if policy.mode == "enforce":
+                        desired = [
+                            "mergegate:needs-human-review",
+                            f"risk:{policy_result.final_risk.value.lower()}",
+                        ]
+                        lbl_key = f"{pr_run_id}:labels:{','.join(sorted(desired))}"
+                        lbl_res = await self._execute_idempotent_action(
+                            pr_run_id=pr_run_id,
+                            mode=policy.mode,
+                            risk_level=policy_result.final_risk.value,
+                            decision="ESCALATE_TO_HUMAN",
+                            action_key=lbl_key,
+                            action_type="add_labels",
+                            fn=lambda: self._add_labels_dict(repo_full_name, pr_number, desired),
+                        )
+                        esc_labels = list(lbl_res.get("labels", desired))
+
+                    with self._session_factory() as session:
+                        run = session.get(PRRun, pr_run_id)
+                        assert run is not None
+                        run.status = PRRunStatus.ESCALATE_TO_HUMAN.value
+                        run.decision = PRRunStatus.ESCALATE_TO_HUMAN.value
+                        session.add(
+                            AuditLog(
+                                pr_run_id=pr_run_id,
+                                actor="steward",
+                                action="steward_escalated_terminal",
+                                mode=policy.mode,
+                                risk_level=policy_result.final_risk.value,
+                                decision=PRRunStatus.ESCALATE_TO_HUMAN.value,
+                                details={
+                                    "escalation_reason": steward_outcome.escalation_reason,
+                                    "comment_id": esc_res.get("remote_id"),
+                                    "applied_labels": esc_labels,
+                                },
+                            )
+                        )
+                        session.commit()
+
+                    logger.warning(
+                        "state_machine_terminated_by_steward_escalation",
+                        reason=steward_outcome.escalation_reason,
+                    )
+                    return StateMachineResult(
+                        pr_run_id=pr_run_id,
+                        status=PRRunStatus.ESCALATE_TO_HUMAN,
+                        mode=policy.mode,
+                        policy_result=policy_result,
+                        ci_status=ci_status,
+                        review_report=review_report,
+                        steward_outcome=steward_outcome,
+                        comment_id=str(esc_res.get("remote_id", "")) or None,
+                        applied_labels=esc_labels,
+                    )
 
                 # If Steward produced a verified patch, re-review updated diff before DECIDING
                 if steward_outcome.status == "FIXED" and steward_outcome.exported_patch:
@@ -265,7 +686,6 @@ class PRStateMachine:
                         pr_title=pr_title,
                         used_tokens=used_tokens,
                     )
-                    # Local sandbox verification succeeded after Steward patch
                     if ci_status.state == "failure":
                         ci_status = CIStatus(
                             state="success",
@@ -321,6 +741,18 @@ class PRStateMachine:
                     )
                 total_tokens_all = run.total_prompt_tokens + run.total_completion_tokens
                 total_cost_all = run.total_cost_usd
+
+                summary_markdown = render_decision_markdown(
+                    policy_result=policy_result,
+                    review_report=review_report,
+                    ci_status=ci_status,
+                    decision=decision,
+                    pr_run_id=pr_run_id,
+                    mode=policy.mode,
+                    total_tokens=total_tokens_all,
+                    total_cost_usd=total_cost_all,
+                    steward_outcome=steward_outcome,
+                )
                 session.add(
                     AuditLog(
                         pr_run_id=pr_run_id,
@@ -329,58 +761,26 @@ class PRStateMachine:
                         mode=policy.mode,
                         risk_level=policy_result.final_risk.value,
                         decision=decision.decision,
-                        details=decision.model_dump(),
+                        details={
+                            "decision_payload": decision.model_dump(),
+                            "summary_markdown": summary_markdown,
+                        },
                     )
                 )
                 session.commit()
 
-            # 5. APPLY ACTION (observe vs enforce) & FINALIZE STATUS
-            summary_markdown = render_decision_markdown(
-                policy_result=policy_result,
-                review_report=review_report,
-                ci_status=ci_status,
-                decision=decision,
-                pr_run_id=pr_run_id,
-                mode=policy.mode,
-                total_tokens=total_tokens_all,
-                total_cost_usd=total_cost_all,
-                steward_outcome=steward_outcome,
-            )
-
-            comment_id: str | None = None
-            review_action_id: str | None = None
-            applied_labels: list[str] = []
-
-            if policy.mode == "observe":
-                comment = await self._git_provider.post_comment(
-                    repo_full_name, pr_number, summary_markdown
+            # 5. APPLY ACTION (idempotent observe vs enforce) & FINALIZE STATUS
+            comment_id, review_action_id, applied_labels, action_audit = (
+                await self._dispatch_decision_actions(
+                    pr_run_id=pr_run_id,
+                    repo_full_name=repo_full_name,
+                    pr_number=pr_number,
+                    mode=policy.mode,
+                    risk_level=policy_result.final_risk.value,
+                    decision=decision,
+                    summary_markdown=summary_markdown,
                 )
-                comment_id = comment.id
-                action_audit = "observe_comment_posted"
-            else:
-                if decision.decision == "AUTO_APPROVE":
-                    review_action = await self._git_provider.approve_pr(
-                        repo_full_name, pr_number, summary_markdown
-                    )
-                    review_action_id = review_action.id
-                    action_audit = "enforce_pr_approved"
-                elif decision.decision == "REQUEST_CHANGES":
-                    review_action = await self._git_provider.request_changes(
-                        repo_full_name, pr_number, summary_markdown
-                    )
-                    review_action_id = review_action.id
-                    action_audit = "enforce_changes_requested"
-                else:
-                    comment = await self._git_provider.post_comment(
-                        repo_full_name, pr_number, summary_markdown
-                    )
-                    comment_id = comment.id
-                    action_audit = "enforce_escalated_to_human"
-
-                if decision.recommended_labels:
-                    applied_labels = await self._git_provider.add_labels(
-                        repo_full_name, pr_number, decision.recommended_labels
-                    )
+            )
 
             final_status = (
                 PRRunStatus.ESCALATE_TO_HUMAN
@@ -461,22 +861,25 @@ class PRStateMachine:
 
         except Exception as exc:
             logger.exception("state_machine_failed", error=str(exc))
-            with self._session_factory() as session:
-                run = session.get(PRRun, pr_run_id)
-                if run is not None:
-                    run.status = PRRunStatus.FAILED.value
-                    session.add(
-                        AuditLog(
-                            pr_run_id=pr_run_id,
-                            actor="state_machine",
-                            action="state_machine_failed",
-                            mode=run.mode,
-                            risk_level=run.risk_level,
-                            details={"error": str(exc)},
-                        )
-                    )
-                    session.commit()
+            self._mark_failed(pr_run_id, str(exc))
             raise
+
+    def _mark_failed(self, pr_run_id: str, error_text: str) -> None:
+        with self._session_factory() as session:
+            run = session.get(PRRun, pr_run_id)
+            if run is not None:
+                run.status = PRRunStatus.FAILED.value
+                session.add(
+                    AuditLog(
+                        pr_run_id=pr_run_id,
+                        actor="state_machine",
+                        action="state_machine_failed",
+                        mode=run.mode,
+                        risk_level=run.risk_level,
+                        details={"error": error_text},
+                    )
+                )
+                session.commit()
 
     async def _run_reviewer_stage(
         self,
@@ -550,7 +953,7 @@ class PRStateMachine:
         risk_level: str,
         steward_outcome: StewardOutcome,
         sandbox_events: list[tuple[str, dict[str, Any]]],
-    ) -> None:
+    ) -> tuple[int, float]:
         with self._session_factory() as session:
             run = session.get(PRRun, pr_run_id)
             assert run is not None
@@ -558,6 +961,8 @@ class PRStateMachine:
             run.total_prompt_tokens += steward_outcome.total_prompt_tokens
             run.total_completion_tokens += steward_outcome.total_completion_tokens
             run.total_cost_usd = round(run.total_cost_usd + steward_outcome.total_cost_usd, 8)
+            total_tokens_all = run.total_prompt_tokens + run.total_completion_tokens
+            total_cost_all = run.total_cost_usd
 
             for step_trace in steward_outcome.step_traces:
                 session.add(
@@ -625,3 +1030,4 @@ class PRStateMachine:
                 )
             )
             session.commit()
+            return total_tokens_all, total_cost_all

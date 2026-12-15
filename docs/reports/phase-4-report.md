@@ -1,8 +1,8 @@
 # Phase 4 阶段报告：远程 CI 接入、Approver Agent、完整状态机与离线评测
 
-- **前序基线提交**：`a624235`
+- **前序基线提交**：`a624235` → `b29a8f0`（初版）→ 验收修复闭环
 - **Git 仓库**：`https://github.com/skelpeep/Star-PR.git` (`main`)
-- **阶段状态**：✅ 已完成全部 Phase 4 交付，59 项离线单测/E2E/冷启动测试通过，静态检查 0 错误，离线回测 CLI 跑通
+- **阶段状态**：✅ 已完成初版交付及全部 P1/P2 验收问题修复（68 项离线测试/冷启动全绿，静态检查 0 错误，离线回测 CLI 明确标注 `offline_mock` 边界）
 
 ---
 
@@ -47,9 +47,21 @@
 | GitHub `check_suite`/`workflow_run` 解析、`get_ci_status`、`approve_pr`、`add_labels` | 离线 `MockTransport` 单测 | ✅ 通过（2/2） | `tests/test_github_provider.py` |
 | `ApproverAgent` 确定性门禁（LOW/MEDIUM 自动审批、CI 失败/待定拦截、HIGH 强制清单、Steward 升级、边界推理） | 单元测试 + Mock LLM | ✅ 通过（3/3） | `tests/test_approver_agent.py` |
 | `PRStateMachine` 全链路 E2E（`observe` 不越权、`enforce` 自动审批与高危转人工、CI Webhook 终态去重、Steward 修复→复审→审批闭环） | `TestClient` + SQLite 端到端测试 | ✅ 通过（2/2） | `tests/test_state_machine_e2e.py` |
-| 离线回测数据集指标统计与 CLI JSON/Markdown 输出 | 离线测试 + CLI 实测 | ✅ 准确率 100%、高危召回 100%、误报率 0%、均耗 158 Tokens | `tests/test_evals.py` |
-| 13 个核心模块独立子进程冷启动导入（新增 `approver`、`state_machine`、`evals.runner`） | 子进程冷启动回归 | ✅ 13/13 通过，无循环导入 | `tests/test_imports.py` |
-| 全量测试与静态检查（含 Phase 1–3 全部回归） | `pytest -q` & `ruff check app evals tests` | ✅ `59 passed, 1 skipped`，0 Lint 错误，0 CLI Warning | 全量测试套件 |
+| 离线回测数据集指标统计与 CLI JSON/Markdown 输出 | 离线测试 + CLI 实测（`offline_mock` 自洽基线模式） | ✅ 8/8 规则自洽复现、均耗 158 Tokens（注：仅验证规则与编排自洽，不代表真实 LLM 盲测准确率） | `tests/test_evals.py` |
+| 15 个核心模块独立子进程冷启动导入 | 子进程冷启动回归 | ✅ 15/15 通过，无循环导入 | `tests/test_imports.py` |
+| 默认应用 Steward + 隔离工作区自动装配 & 临时目录清理 | 单元 + 集成测试 | ✅ 2/2 通过（无 `.git` 与推送凭据） | `tests/test_phase4_hardening.py` |
+| GitHub Check Runs 分页（第 2 页失败不漏判）与多 PR CI Webhook | `MockTransport` + `TestClient` | ✅ 3/3 通过 | `tests/test_github_provider.py`, `tests/test_phase4_hardening.py` |
+| 外部动作幂等（`approve_pr` 成功后 `add_labels` 失败重试不重复审批）与 Steward 升级立即终止不调 Approver | 状态机故障注入测试 | ✅ 2/2 通过 | `tests/test_phase4_hardening.py` |
+| 旧版 SQLite 数据库增量迁移（自动补齐 `pr_runs.base_sha` 且幂等） | 遗留表结构升级测试 | ✅ 1/1 通过 | `tests/test_migrations.py` |
+| 全量测试与静态检查（含 Phase 1–3 全部回归） | `pytest -v` & `ruff check app evals tests` | ✅ `68 passed, 1 skipped`，0 Lint 错误，0 CLI Warning | 全量测试套件 |
+
+### 2.1 验收复审修复记录（P1 / P2 全量闭环）
+1. **修复 P1（默认应用未装配 Steward 与隔离工作区）**：新增 [app/core/workspace_factory.py](../../app/core/workspace_factory.py)（`GitProviderWorkspaceFactory` + `EphemeralIsolatedWorkspace`，按 PR `head_sha` 创建临时隔离目录，绝不写入 `.git` 或任何 Push/Approve 凭据，执行结束自动清理）；并在 [app/main.py](../../app/main.py) 的 `create_app()` 中默认装配 `SandboxRunner`、`StewardAgent` 与 `workspace_factory`。
+2. **修复 P1（Check Runs 未分页可能漏判失败检查）**：在 [app/providers/github.py](../../app/providers/github.py) 的 `get_ci_status()` 中实现 `per_page=100` 循环分页聚合，覆盖第 2 页失败检查拦截测试。
+3. **修复 P1（CI Webhook 仅处理 `pull_requests[0]`）**：新增 `GitProvider.parse_webhook_events()`，并在 [app/main.py](../../app/main.py) 遍历处理所有关联 PR，逐一记录 CI 审计与调度。
+4. **修复 P1（外部动作幂等、并发锁与 `FAILED` 恢复重试）**：在 [app/core/state_machine.py](../../app/core/state_machine.py) 增加单 PR 异步执行锁、外部动作 `external_action_started` / `external_action_succeeded` 幂等键审计与评论幂等标记；`FAILED` 状态重试时若已落盘 `decision_made` 则直接从动作派发阶段恢复，跳过已成功的远端 Approve/Comment，避免重复审批或重复调 LLM。
+5. **修复 P1（历史数据库迁移机制）**：新增版本化迁移器 [app/db/migrations.py](../../app/db/migrations.py)（`schema_migrations` 追踪表 + `0002_add_pr_runs_base_sha` 增量列迁移），并接入 `init_db()`。
+6. **修复 P2（Steward 升级后立即终止 + 离线评测边界澄清）**：Steward 返回 `ESCALATE_TO_HUMAN` 时直接落库终态、发送人工复核通知并返回，不再进入 `DECIDING` 或调用 `ApproverAgent`；[evals/runner.py](../../evals/runner.py) 显式区分 `offline_mock`（规则/编排自洽检查）与 `live_llm`，避免与真实 LLM 盲测混淆。
 
 ---
 
