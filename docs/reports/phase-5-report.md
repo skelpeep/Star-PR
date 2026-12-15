@@ -49,7 +49,11 @@
 4. **整体验收 P1 闭环（完整仓库工作区 + 跨进程原子幂等）**：
    - **完整仓库归档物化**：在 [app/providers/github.py](../../app/providers/github.py) 实现 `download_repo_archive()`（`GET /repos/{repo}/tarball/{head_sha}`），在 [app/core/workspace_factory.py](../../app/core/workspace_factory.py) 实现 `safe_extract_tarball()`（安全解包完整仓库，剥离 `.git/`、拦截路径穿越/软链/归档炸弹，获取失败时 Fail-Closed 拒绝在残缺工作区上验证），新增依赖未变更模块与未变更测试文件的完整验证回归测试。
    - **跨进程数据库原子幂等抢占**：在 [app/db/models.py](../../app/db/models.py) 与 [app/db/migrations.py](../../app/db/migrations.py) 新增 `external_actions` 表（`action_key` 唯一约束 + `0003_create_external_actions` 迁移），在 [app/core/state_machine.py](../../app/core/state_machine.py) 改用数据库 `UNIQUE INSERT` / 条件 `UPDATE` 实现跨 Worker 原子抢占、等待收敛与崩溃租约回收，并补充独立双 Worker 共享文件 SQLite 的并发竞态测试（`approve_calls == 1`、`label_calls == 1`）。
-   - **最新复测结果**：`85 passed, 1 skipped`、`ruff check app evals tests` 0 错误、`cd web && npm run build` 通过。
+   - **最新复测结果**：`87 passed, 1 skipped`（0 警告）、`ruff check app evals tests` 0 错误、`cd web && npm run build` 通过。
+5. **P2 最终加固闭环（流式归档防炸弹 + 崩溃窗口远端对账）**：
+   - **流式下载与逐成员解压**：[app/providers/github.py](../../app/providers/github.py) 的 `download_repo_archive()` 改为 `httpx.stream` + `Content-Length` 与流式累计压缩字节上限（默认 20 MiB）；[app/core/workspace_factory.py](../../app/core/workspace_factory.py) 改用 `tarfile.open(..., mode="r|*")` 逐成员流式迭代（彻底移除 `getmembers()` 一次性载入），达到成员数、文件数或解压字节上限时立即中止。
+   - **崩溃窗口远端幂等对账**：[app/providers/github.py](../../app/providers/github.py) 新增 `find_comment_by_marker()` / `find_review_by_marker()`；[app/core/state_machine.py](../../app/core/state_machine.py) 遇到 Worker 崩溃遗留的过期 `IN_PROGRESS` 租约时，先切至 `RECONCILING` 并核对远端幂等标记——已存在则直接对账为 `SUCCEEDED` 避免重复，无法确认则置为 `NEEDS_MANUAL_RECONCILIATION` 并安全转人工（`ESCALATE_TO_HUMAN`），绝不盲目重试。
+   - **零警告清理**：将 [app/api/dashboard.py](../../app/api/dashboard.py) 的 `HTTP_422_UNPROCESSABLE_ENTITY` 替换为 `HTTP_422_UNPROCESSABLE_CONTENT`，全量单测 0 警告。
 | 浏览器全链路可视化巡检（连接真实 FastAPI + 演示 SQLite 数据） | 浏览器实测 `http://127.0.0.1:3000/` | ✅ 3 大视图正常渲染、护栏 Diff/清单勾选/策略校验/Shadow Backtest 均 200 通过，0 Console 错误 | 本地联调巡检 |
 
 ---

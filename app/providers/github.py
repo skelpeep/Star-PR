@@ -355,18 +355,111 @@ class GitHubProvider(GitProvider):
                 return None
         return str(content_raw)
 
-    async def download_repo_archive(self, repo_full_name: str, ref: str) -> bytes | None:
-        """Download full repository gzip tarball at an immutable commit SHA / ref."""
+    async def download_repo_archive(
+        self,
+        repo_full_name: str,
+        ref: str,
+        *,
+        max_compressed_bytes: int | None = None,
+    ) -> bytes | None:
+        """Stream-download full repository gzip tarball enforcing an upfront compressed byte cap."""
+        limit = max_compressed_bytes if max_compressed_bytes is not None else 20 * 1024 * 1024
         encoded_ref = quote(ref.strip(), safe="")
-        resp = await self._client.get(
+        chunks: list[bytes] = []
+        total_read = 0
+
+        async with self._client.stream(
+            "GET",
             self._build_url(f"/repos/{repo_full_name}/tarball/{encoded_ref}"),
             headers=self._request_headers({"Accept": "application/vnd.github+json"}),
             follow_redirects=True,
-        )
-        if resp.status_code == 404:
-            return None
-        self._raise_for_error(resp)
-        return bytes(resp.content)
+        ) as resp:
+            if resp.status_code == 404:
+                return None
+            if not resp.is_success:
+                await resp.aread()
+                self._raise_for_error(resp)
+
+            content_len = resp.headers.get("Content-Length")
+            if content_len is not None:
+                try:
+                    if int(content_len) > limit:
+                        raise ValueError(
+                            f"Repository archive Content-Length ({content_len} bytes) "
+                            f"exceeds compressed limit ({limit} bytes)"
+                        )
+                except ValueError as exc:
+                    if "exceeds compressed limit" in str(exc):
+                        raise
+
+            async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                total_read += len(chunk)
+                if total_read > limit:
+                    raise ValueError(
+                        f"Repository archive stream exceeded compressed limit ({limit} bytes)"
+                    )
+                chunks.append(chunk)
+
+        return b"".join(chunks)
+
+    async def find_comment_by_marker(
+        self, repo_full_name: str, pr_number: int, marker: str
+    ) -> PRComment | None:
+        """Scan paginated PR comments for an existing idempotency marker."""
+        page = 1
+        per_page = 100
+        while True:
+            resp = await self._client.get(
+                self._build_url(f"/repos/{repo_full_name}/issues/{pr_number}/comments"),
+                params={"per_page": per_page, "page": page},
+                headers=self._request_headers(),
+            )
+            if resp.status_code == 404:
+                return None
+            self._raise_for_error(resp)
+            batch: list[dict[str, Any]] = resp.json()
+            for item in batch:
+                body = str(item.get("body", ""))
+                if marker in body:
+                    return PRComment(
+                        id=str(item["id"]),
+                        body=body,
+                        url=str(item.get("html_url", "")),
+                    )
+            if len(batch) < per_page:
+                break
+            page += 1
+        return None
+
+    async def find_review_by_marker(
+        self, repo_full_name: str, pr_number: int, marker: str
+    ) -> PRReviewActionResult | None:
+        """Scan paginated PR reviews for an existing idempotency marker."""
+        page = 1
+        per_page = 100
+        while True:
+            resp = await self._client.get(
+                self._build_url(f"/repos/{repo_full_name}/pulls/{pr_number}/reviews"),
+                params={"per_page": per_page, "page": page},
+                headers=self._request_headers(),
+            )
+            if resp.status_code == 404:
+                return None
+            self._raise_for_error(resp)
+            batch: list[dict[str, Any]] = resp.json()
+            for item in batch:
+                body = str(item.get("body", ""))
+                if marker in body:
+                    return PRReviewActionResult(
+                        id=str(item["id"]),
+                        state=str(item.get("state", "")),
+                        body=body,
+                        url=str(item.get("html_url", "")),
+                    )
+            if len(batch) < per_page:
+                break
+            page += 1
+        return None
 
     async def get_ci_status(self, repo_full_name: str, ref: str) -> CIStatus:
         """Fetch and aggregate ALL paginated GitHub Check Runs for a commit ref."""

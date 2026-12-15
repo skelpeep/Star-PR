@@ -46,6 +46,17 @@ class ExternalActionInProgressError(RuntimeError):
         self.action_key = action_key
 
 
+class ExternalActionNeedsReconciliationError(RuntimeError):
+    """Raised when a stale crashed-worker action cannot be confirmed remotely and needs human review."""
+
+    def __init__(self, action_key: str, reason: str = "") -> None:
+        msg = f"External action '{action_key}' has uncertain remote state and requires manual reconciliation"
+        if reason:
+            msg = f"{msg}: {reason}"
+        super().__init__(msg)
+        self.action_key = action_key
+
+
 class StateMachineResult(BaseModel):
     """Structured final outcome of executing the full MergeGate PRStateMachine."""
 
@@ -200,6 +211,9 @@ class PRStateMachine:
             if existing.status == "SUCCEEDED" and existing.result_payload is not None:
                 return "succeeded", dict(existing.result_payload)
 
+            if existing.status == "NEEDS_MANUAL_RECONCILIATION":
+                return "needs_reconciliation", None
+
             if existing.status == "FAILED":
                 res = session.execute(
                     update(ExternalAction)
@@ -219,9 +233,12 @@ class PRStateMachine:
                     return "claimed", None
                 return "in_progress", None
 
-            # status == "IN_PROGRESS": check whether lease expired (crashed worker recovery)
+            # status == "IN_PROGRESS" (or "RECONCILING"): if lease expired, enter reconciliation
+            # instead of blindly retrying a potentially already-applied remote side effect.
             claimed_at_utc = self._ensure_utc(existing.claimed_at)
-            if now - claimed_at_utc >= timedelta(seconds=self._action_stale_lease_seconds):
+            if existing.status == "IN_PROGRESS" and (
+                now - claimed_at_utc >= timedelta(seconds=self._action_stale_lease_seconds)
+            ):
                 res = session.execute(
                     update(ExternalAction)
                     .where(
@@ -229,11 +246,11 @@ class PRStateMachine:
                         ExternalAction.status == "IN_PROGRESS",
                         ExternalAction.claimed_at == existing.claimed_at,
                     )
-                    .values(claimed_at=now, updated_at=now)
+                    .values(status="RECONCILING", claimed_at=now, updated_at=now)
                 )
                 session.commit()
                 if res.rowcount == 1:
-                    return "claimed", None
+                    return "reconcile", None
 
             return "in_progress", None
 
@@ -247,8 +264,9 @@ class PRStateMachine:
         action_key: str,
         action_type: str,
         fn: Callable[[], Awaitable[dict[str, Any]]],
+        reconcile_fn: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> dict[str, Any]:
-        """Run a remote Git provider side effect at most once across processes & retries."""
+        """Run a remote Git provider side effect safely across processes, crashes, and retries."""
         deadline = time.monotonic() + self._action_claim_wait_seconds
 
         while True:
@@ -259,6 +277,18 @@ class PRStateMachine:
             )
             if claim_state == "succeeded" and cached_payload is not None:
                 return cached_payload
+            if claim_state == "needs_reconciliation":
+                raise ExternalActionNeedsReconciliationError(action_key)
+            if claim_state == "reconcile":
+                return await self._reconcile_stale_action(
+                    pr_run_id=pr_run_id,
+                    mode=mode,
+                    risk_level=risk_level,
+                    decision=decision,
+                    action_key=action_key,
+                    action_type=action_type,
+                    reconcile_fn=reconcile_fn,
+                )
             if claim_state == "claimed":
                 break
             if time.monotonic() >= deadline:
@@ -325,6 +355,110 @@ class PRStateMachine:
             session.commit()
         return succeeded_details
 
+    async def _reconcile_stale_action(
+        self,
+        *,
+        pr_run_id: str,
+        mode: str,
+        risk_level: str | None,
+        decision: str | None,
+        action_key: str,
+        action_type: str,
+        reconcile_fn: Callable[[], Awaitable[dict[str, Any] | None]] | None,
+    ) -> dict[str, Any]:
+        """Reconcile a crashed worker's expired IN_PROGRESS action against remote markers.
+
+        If the remote marker is found, mark SUCCEEDED without duplicating.
+        If remote state cannot be confirmed, mark NEEDS_MANUAL_RECONCILIATION instead of retrying.
+        """
+        reconciled: dict[str, Any] | None = None
+        reconcile_error: str = ""
+        if reconcile_fn is not None:
+            try:
+                reconciled = await reconcile_fn()
+            except Exception as exc:  # noqa: BLE001
+                reconcile_error = str(exc)
+
+        now = datetime.now(UTC)
+        if reconciled is not None:
+            details = {
+                "action_key": action_key,
+                "action_type": action_type,
+                "reconciled": True,
+                **reconciled,
+            }
+            remote_id_val = str(reconciled.get("remote_id", "")) or None
+            with self._session_factory() as session:
+                session.execute(
+                    update(ExternalAction)
+                    .where(ExternalAction.action_key == action_key)
+                    .values(
+                        status="SUCCEEDED",
+                        remote_id=remote_id_val,
+                        result_payload=details,
+                        error_message=None,
+                        updated_at=now,
+                    )
+                )
+                session.add(
+                    AuditLog(
+                        pr_run_id=pr_run_id,
+                        actor="state_machine",
+                        action="external_action_reconciled",
+                        mode=mode,
+                        risk_level=risk_level,
+                        decision=decision,
+                        details=details,
+                    )
+                )
+                session.commit()
+            return details
+
+        reason = reconcile_error or "Remote idempotency marker not confirmed after worker crash"
+        with self._session_factory() as session:
+            session.execute(
+                update(ExternalAction)
+                .where(ExternalAction.action_key == action_key)
+                .values(
+                    status="NEEDS_MANUAL_RECONCILIATION",
+                    error_message=reason,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                AuditLog(
+                    pr_run_id=pr_run_id,
+                    actor="state_machine",
+                    action="external_action_needs_reconciliation",
+                    mode=mode,
+                    risk_level=risk_level,
+                    decision="ESCALATE_TO_HUMAN",
+                    details={
+                        "action_key": action_key,
+                        "action_type": action_type,
+                        "reason": reason,
+                    },
+                )
+            )
+            session.commit()
+        raise ExternalActionNeedsReconciliationError(action_key, reason=reason)
+
+    async def _find_comment_dict(
+        self, repo_full_name: str, pr_number: int, marker: str
+    ) -> dict[str, Any] | None:
+        found = await self._git_provider.find_comment_by_marker(repo_full_name, pr_number, marker)
+        if found is None:
+            return None
+        return {"remote_id": found.id, "url": found.url}
+
+    async def _find_review_dict(
+        self, repo_full_name: str, pr_number: int, marker: str
+    ) -> dict[str, Any] | None:
+        found = await self._git_provider.find_review_by_marker(repo_full_name, pr_number, marker)
+        if found is None:
+            return None
+        return {"remote_id": found.id, "state": found.state, "url": found.url}
+
     async def _dispatch_decision_actions(
         self,
         *,
@@ -343,7 +477,8 @@ class PRStateMachine:
 
         if mode == "observe":
             key = f"{pr_run_id}:observe_comment:{decision.decision}"
-            body = f"{summary_markdown}\n<!-- mergegate:idempotency-key:{key} -->"
+            marker = f"<!-- mergegate:idempotency-key:{key} -->"
+            body = f"{summary_markdown}\n{marker}"
             res = await self._execute_idempotent_action(
                 pr_run_id=pr_run_id,
                 mode=mode,
@@ -352,13 +487,15 @@ class PRStateMachine:
                 action_key=key,
                 action_type="post_comment",
                 fn=lambda: self._post_comment_dict(repo_full_name, pr_number, body),
+                reconcile_fn=lambda: self._find_comment_dict(repo_full_name, pr_number, marker),
             )
             comment_id = str(res.get("remote_id", "")) or None
             action_audit = "observe_comment_posted"
         else:
             if decision.decision == "AUTO_APPROVE":
                 key = f"{pr_run_id}:enforce_approve"
-                body = f"{summary_markdown}\n<!-- mergegate:idempotency-key:{key} -->"
+                marker = f"<!-- mergegate:idempotency-key:{key} -->"
+                body = f"{summary_markdown}\n{marker}"
                 res = await self._execute_idempotent_action(
                     pr_run_id=pr_run_id,
                     mode=mode,
@@ -367,12 +504,14 @@ class PRStateMachine:
                     action_key=key,
                     action_type="approve_pr",
                     fn=lambda: self._approve_pr_dict(repo_full_name, pr_number, body),
+                    reconcile_fn=lambda: self._find_review_dict(repo_full_name, pr_number, marker),
                 )
                 review_action_id = str(res.get("remote_id", "")) or None
                 action_audit = "enforce_pr_approved"
             elif decision.decision == "REQUEST_CHANGES":
                 key = f"{pr_run_id}:enforce_request_changes"
-                body = f"{summary_markdown}\n<!-- mergegate:idempotency-key:{key} -->"
+                marker = f"<!-- mergegate:idempotency-key:{key} -->"
+                body = f"{summary_markdown}\n{marker}"
                 res = await self._execute_idempotent_action(
                     pr_run_id=pr_run_id,
                     mode=mode,
@@ -381,12 +520,14 @@ class PRStateMachine:
                     action_key=key,
                     action_type="request_changes",
                     fn=lambda: self._request_changes_dict(repo_full_name, pr_number, body),
+                    reconcile_fn=lambda: self._find_review_dict(repo_full_name, pr_number, marker),
                 )
                 review_action_id = str(res.get("remote_id", "")) or None
                 action_audit = "enforce_changes_requested"
             else:
                 key = f"{pr_run_id}:enforce_escalate_comment"
-                body = f"{summary_markdown}\n<!-- mergegate:idempotency-key:{key} -->"
+                marker = f"<!-- mergegate:idempotency-key:{key} -->"
+                body = f"{summary_markdown}\n{marker}"
                 res = await self._execute_idempotent_action(
                     pr_run_id=pr_run_id,
                     mode=mode,
@@ -395,6 +536,7 @@ class PRStateMachine:
                     action_key=key,
                     action_type="post_comment",
                     fn=lambda: self._post_comment_dict(repo_full_name, pr_number, body),
+                    reconcile_fn=lambda: self._find_comment_dict(repo_full_name, pr_number, marker),
                 )
                 comment_id = str(res.get("remote_id", "")) or None
                 action_audit = "enforce_escalated_to_human"
@@ -584,6 +726,19 @@ class PRStateMachine:
                         review_action_id=review_action_id,
                         applied_labels=applied_labels,
                     )
+                except ExternalActionNeedsReconciliationError:
+                    with self._session_factory() as session:
+                        run = session.get(PRRun, pr_run_id)
+                        if run is not None:
+                            run.status = PRRunStatus.ESCALATE_TO_HUMAN.value
+                            run.decision = PRRunStatus.ESCALATE_TO_HUMAN.value
+                            session.commit()
+                    return StateMachineResult(
+                        pr_run_id=pr_run_id,
+                        status=PRRunStatus.ESCALATE_TO_HUMAN,
+                        mode=persisted_mode,
+                        recovered_from_failed=True,
+                    )
                 except Exception as exc:
                     self._mark_failed(pr_run_id, str(exc))
                     raise
@@ -634,6 +789,19 @@ class PRStateMachine:
                         recovered_from_failed=True,
                         comment_id=esc_comment_id,
                         applied_labels=esc_labels,
+                    )
+                except ExternalActionNeedsReconciliationError:
+                    with self._session_factory() as session:
+                        run = session.get(PRRun, pr_run_id)
+                        if run is not None:
+                            run.status = PRRunStatus.ESCALATE_TO_HUMAN.value
+                            run.decision = PRRunStatus.ESCALATE_TO_HUMAN.value
+                            session.commit()
+                    return StateMachineResult(
+                        pr_run_id=pr_run_id,
+                        status=PRRunStatus.ESCALATE_TO_HUMAN,
+                        mode=persisted_mode,
+                        recovered_from_failed=True,
                     )
                 except Exception as exc:
                     self._mark_failed(pr_run_id, str(exc))
@@ -1027,6 +1195,23 @@ class PRStateMachine:
                 applied_labels=applied_labels,
             )
 
+        except ExternalActionNeedsReconciliationError as exc:
+            logger.warning("state_machine_action_needs_manual_reconciliation", error=str(exc))
+            with self._session_factory() as session:
+                run = session.get(PRRun, pr_run_id)
+                if run is not None:
+                    run.status = PRRunStatus.ESCALATE_TO_HUMAN.value
+                    run.decision = PRRunStatus.ESCALATE_TO_HUMAN.value
+                    session.commit()
+                    mode_val = run.mode
+                else:
+                    mode_val = "observe"
+            return StateMachineResult(
+                pr_run_id=pr_run_id,
+                status=PRRunStatus.ESCALATE_TO_HUMAN,
+                mode=mode_val,
+            )
+
         except TokenBudgetExceededError as exc:
             logger.warning("state_machine_token_budget_exceeded", error=str(exc))
             with self._session_factory() as session:
@@ -1152,6 +1337,7 @@ class PRStateMachine:
         escalation_markdown: str,
     ) -> tuple[str | None, list[str]]:
         esc_key = f"{pr_run_id}:steward_escalation_comment"
+        esc_marker = f"<!-- mergegate:idempotency-key:{esc_key} -->"
         esc_res = await self._execute_idempotent_action(
             pr_run_id=pr_run_id,
             mode=mode,
@@ -1162,8 +1348,9 @@ class PRStateMachine:
             fn=lambda: self._post_comment_dict(
                 repo_full_name,
                 pr_number,
-                f"{escalation_markdown}\n<!-- mergegate:idempotency-key:{esc_key} -->",
+                f"{escalation_markdown}\n{esc_marker}",
             ),
+            reconcile_fn=lambda: self._find_comment_dict(repo_full_name, pr_number, esc_marker),
         )
         esc_labels: list[str] = []
         if mode == "enforce":

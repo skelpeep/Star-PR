@@ -10,8 +10,10 @@ from pathlib import Path
 from app.agents.steward import IsolatedWorkspace, WorkspaceSecurityError
 from app.providers.base import GitProvider
 
-DEFAULT_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024  # 50 MiB uncompressed limit
+DEFAULT_MAX_COMPRESSED_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed download cap
+DEFAULT_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024  # 50 MiB uncompressed extraction cap
 DEFAULT_MAX_ARCHIVE_FILES = 5_000
+DEFAULT_MAX_ARCHIVE_MEMBERS = 10_000
 
 
 class WorkspaceMaterializationError(RuntimeError):
@@ -32,26 +34,26 @@ class EphemeralIsolatedWorkspace(IsolatedWorkspace):
             self._cleaned = True
 
 
-def _detect_single_root_prefix(members: list[tarfile.TarInfo]) -> str | None:
-    """Detect GitHub-style single top-level wrapper folder (e.g. 'owner-repo-sha/')."""
-    top_segments: set[str] = set()
-    for member in members:
-        cleaned = member.name.replace("\\", "/").strip().lstrip("./").lstrip("/")
-        if not cleaned or cleaned == "pax_global_header":
-            continue
-        first_segment = cleaned.split("/", 1)[0]
-        top_segments.add(first_segment)
-        if len(top_segments) > 1:
-            return None
+def _promote_extracted_tree(staging_root: Path, dest_root: Path) -> list[str]:
+    """Promote files from staging_root to dest_root, stripping a single GitHub wrapper folder."""
+    top_entries = list(staging_root.iterdir())
+    if len(top_entries) == 1 and top_entries[0].is_dir():
+        source_root = top_entries[0]
+    else:
+        source_root = staging_root
 
-    if len(top_segments) != 1:
-        return None
-    root_seg = next(iter(top_segments))
-    # Only strip if at least one nested path exists underneath that top-level folder
-    has_nested = any(
-        "/" in m.name.replace("\\", "/").strip().lstrip("./").lstrip("/") for m in members
-    )
-    return root_seg if has_nested else None
+    final_files: list[str] = []
+    for item in sorted(source_root.rglob("*")):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(source_root).as_posix()
+        target = (dest_root / rel).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(item), str(target))
+        final_files.append(rel)
+
+    shutil.rmtree(staging_root, ignore_errors=True)
+    return final_files
 
 
 def safe_extract_tarball(
@@ -60,25 +62,35 @@ def safe_extract_tarball(
     *,
     max_total_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES,
     max_files: int = DEFAULT_MAX_ARCHIVE_FILES,
+    max_members: int | None = None,
 ) -> list[str]:
-    """Safely extract a repository tarball into dest_root with strict security guards.
+    """Stream-extract a repository tarball without pre-loading all TarInfo members.
 
     Protections:
+      - Streams members one-by-one via ``tarfile.open(..., mode="r|*")`` (never calls ``getmembers()``).
+      - Aborts immediately if member count, file count, or uncompressed bytes hit limits.
       - Rejects symlinks, hard links, devices, and FIFOs.
       - Rejects absolute paths, '..' path traversal, and resolved path escapes.
       - Skips any '.git/' metadata entries so no Git config/credentials exist in workspace.
-      - Enforces file count and uncompressed byte-size ceilings against archive bombs.
     """
     resolved_root = dest_root.resolve()
-    extracted_files: list[str] = []
+    resolved_root.mkdir(parents=True, exist_ok=True)
+    staging_root = Path(tempfile.mkdtemp(prefix=".extract_", dir=str(resolved_root))).resolve()
+    member_limit = max_members if max_members is not None else max(max_files * 2, DEFAULT_MAX_ARCHIVE_MEMBERS)
+
+    members_seen = 0
+    files_extracted = 0
     total_written = 0
 
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
-            members = tf.getmembers()
-            strip_prefix = _detect_single_root_prefix(members)
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r|*") as tf:
+            for member in tf:
+                members_seen += 1
+                if members_seen > member_limit:
+                    raise WorkspaceSecurityError(
+                        f"Archive exceeded maximum member count ({member_limit})"
+                    )
 
-            for member in members:
                 raw_name = member.name.replace("\\", "/").strip()
                 if not raw_name or raw_name == "pax_global_header":
                     continue
@@ -99,14 +111,6 @@ def safe_extract_tarball(
                         f"Archive member contains path traversal ('..'): '{member.name}'"
                     )
 
-                if strip_prefix is not None:
-                    if cleaned == strip_prefix:
-                        continue
-                    prefix_with_slash = f"{strip_prefix}/"
-                    cleaned = cleaned.removeprefix(prefix_with_slash)
-                    if not cleaned:
-                        continue
-
                 rel_posix = posixpath.normpath(cleaned)
                 if rel_posix in {".", ""}:
                     continue
@@ -115,7 +119,7 @@ def safe_extract_tarball(
                     raise WorkspaceSecurityError(
                         f"Archive member escapes root after normalization: '{member.name}'"
                     )
-                if parts[0] == ".git":
+                if ".git" in parts[:2]:
                     continue
 
                 if member.issym() or member.islnk():
@@ -129,7 +133,8 @@ def safe_extract_tarball(
                         f"Unsupported non-regular archive entry: '{member.name}'"
                     )
 
-                if len(extracted_files) >= max_files:
+                files_extracted += 1
+                if files_extracted > max_files:
                     raise WorkspaceSecurityError(
                         f"Archive exceeds maximum allowed file count ({max_files})"
                     )
@@ -138,9 +143,9 @@ def safe_extract_tarball(
                         f"Archive exceeds maximum uncompressed size limit ({max_total_bytes} bytes)"
                     )
 
-                dest_path = (resolved_root / rel_posix).resolve()
+                dest_path = (staging_root / rel_posix).resolve()
                 try:
-                    dest_path.relative_to(resolved_root)
+                    dest_path.relative_to(staging_root)
                 except ValueError as exc:
                     raise WorkspaceSecurityError(
                         f"Extracted file escapes workspace root: '{member.name}'"
@@ -163,21 +168,23 @@ def safe_extract_tarball(
                             )
                         out_fp.write(chunk)
 
-                extracted_files.append(rel_posix)
+        return _promote_extracted_tree(staging_root, resolved_root)
+    except WorkspaceSecurityError:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        raise
     except (tarfile.TarError, EOFError, OSError) as exc:
+        shutil.rmtree(staging_root, ignore_errors=True)
         raise WorkspaceMaterializationError(
             f"Failed to extract repository archive: {exc}"
         ) from exc
-
-    return extracted_files
 
 
 class GitProviderWorkspaceFactory:
     """Materializes a complete, credential-free repository snapshot at a pinned PR head SHA.
 
     Security boundary:
-      - Downloads the full repository archive at the exact ``head_sha`` so unchanged modules,
-        tests, and project configs are present for trustworthy verification.
+      - Stream-downloads the full repository archive at ``head_sha`` with a compressed byte cap.
+      - Stream-extracts members one-by-one without loading all headers into memory.
       - Always extracts into a brand-new ephemeral temp directory (never arbitrary host paths).
       - Contains NO ``.git`` directory and NO push/approve/merge credentials.
       - Rejects symlinks, path traversal, special files, and oversized archives.
@@ -188,12 +195,14 @@ class GitProviderWorkspaceFactory:
         *,
         git_provider: GitProvider,
         max_patch_bytes: int = 65_536,
+        max_compressed_bytes: int = DEFAULT_MAX_COMPRESSED_ARCHIVE_BYTES,
         max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES,
         max_archive_files: int = DEFAULT_MAX_ARCHIVE_FILES,
         base_temp_dir: Path | None = None,
     ) -> None:
         self._git_provider = git_provider
         self._max_patch_bytes = max_patch_bytes
+        self._max_compressed_bytes = max_compressed_bytes
         self._max_archive_bytes = max_archive_bytes
         self._max_archive_files = max_archive_files
         self._base_temp_dir = base_temp_dir
@@ -208,9 +217,15 @@ class GitProviderWorkspaceFactory:
             )
         )
         try:
-            archive_bytes = await self._git_provider.download_repo_archive(
-                repo_full_name, head_sha
-            )
+            try:
+                archive_bytes = await self._git_provider.download_repo_archive(
+                    repo_full_name,
+                    head_sha,
+                    max_compressed_bytes=self._max_compressed_bytes,
+                )
+            except ValueError as exc:
+                raise WorkspaceSecurityError(str(exc)) from exc
+
             if not archive_bytes:
                 raise WorkspaceMaterializationError(
                     f"Unable to download full repository archive for "

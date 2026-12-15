@@ -127,8 +127,26 @@ class GitProvider(ABC):
     ) -> str | None:
         """Fetch UTF-8 content of a file at the given Git ref, or None if not found."""
 
-    async def download_repo_archive(self, repo_full_name: str, ref: str) -> bytes | None:
-        """Download a full repository tarball (.tar.gz) snapshot at the exact Git ref/SHA."""
+    async def download_repo_archive(
+        self,
+        repo_full_name: str,
+        ref: str,
+        *,
+        max_compressed_bytes: int | None = None,
+    ) -> bytes | None:
+        """Download a full repository tarball (.tar.gz) snapshot with compressed size limit."""
+        return None
+
+    async def find_comment_by_marker(
+        self, repo_full_name: str, pr_number: int, marker: str
+    ) -> PRComment | None:
+        """Search existing PR comments for an embedded idempotency marker (crash reconciliation)."""
+        return None
+
+    async def find_review_by_marker(
+        self, repo_full_name: str, pr_number: int, marker: str
+    ) -> PRReviewActionResult | None:
+        """Search existing PR reviews for an embedded idempotency marker (crash reconciliation)."""
         return None
 
     @abstractmethod

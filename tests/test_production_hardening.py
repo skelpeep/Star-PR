@@ -21,7 +21,10 @@ from app.agents.steward import StewardAgent, WorkspaceSecurityError
 from app.config import Settings
 from app.core.llm_router import LLMRouter
 from app.core.sandbox import SandboxRunner
-from app.core.state_machine import PRStateMachine
+from app.core.state_machine import (
+    ExternalActionNeedsReconciliationError,
+    PRStateMachine,
+)
 from app.core.workspace_factory import (
     GitProviderWorkspaceFactory,
     WorkspaceMaterializationError,
@@ -71,6 +74,45 @@ def test_safe_extract_tarball_blocks_traversal_symlinks_and_bombs(workspace_dir:
     big_tar = _build_tar_gz([("repo-sha/big.txt", b"a" * 2048, None, None)])
     with pytest.raises(WorkspaceSecurityError):
         safe_extract_tarball(big_tar, workspace_dir / "t3", max_total_bytes=512)
+
+    # 4. Excessive member count aborted incrementally during streaming iteration
+    many_tar = _build_tar_gz([(f"repo-sha/f{i}.txt", b"x", None, None) for i in range(15)])
+    with pytest.raises(WorkspaceSecurityError):
+        safe_extract_tarball(many_tar, workspace_dir / "t4", max_files=5, max_members=10)
+
+
+async def test_streaming_archive_download_enforces_compressed_byte_cap(
+    workspace_dir: Path,
+) -> None:
+    oversized_bytes = b"\x1f\x8b" + (b"A" * 4096)
+
+    def handler_content_length(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=oversized_bytes,
+            headers={"Content-Length": str(len(oversized_bytes))},
+        )
+
+    def handler_chunked_no_header(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=oversized_bytes)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_content_length)) as c1:
+        factory1 = GitProviderWorkspaceFactory(
+            git_provider=GitHubProvider(token="t", http_client=c1),
+            max_compressed_bytes=1024,
+            base_temp_dir=workspace_dir,
+        )
+        with pytest.raises(WorkspaceSecurityError, match="compressed limit"):
+            await factory1("acme/demo", 1, "sha-big-1")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_chunked_no_header)) as c2:
+        factory2 = GitProviderWorkspaceFactory(
+            git_provider=GitHubProvider(token="t", http_client=c2),
+            max_compressed_bytes=1024,
+            base_temp_dir=workspace_dir,
+        )
+        with pytest.raises(WorkspaceSecurityError, match="compressed limit"):
+            await factory2("acme/demo", 2, "sha-big-2")
 
 
 async def test_workspace_factory_fails_closed_when_archive_unavailable(
@@ -325,11 +367,11 @@ async def test_cross_process_two_workers_atomic_idempotent_approve_and_labels(
     engine_w2.dispose()
 
 
-async def test_stale_external_action_lease_can_be_reclaimed_after_worker_crash(
+async def test_stale_external_action_reconciles_remote_marker_without_duplicating(
     test_settings: Settings,
     db_session_factory,
 ) -> None:
-    """If a crashed worker leaves an expired IN_PROGRESS claim, a healthy worker reclaims it."""
+    """If a crashed worker left a stale IN_PROGRESS row AND remote marker already exists, reconcile to SUCCEEDED without re-executing."""
     with db_session_factory() as session:
         run = PRRun(
             provider="github",
@@ -341,9 +383,11 @@ async def test_stale_external_action_lease_can_be_reclaimed_after_worker_crash(
         session.add(run)
         session.flush()
         run_id = run.id
+        action_key = f"{run_id}:enforce_approve"
+        marker = f"<!-- mergegate:idempotency-key:{action_key} -->"
         session.add(
             ExternalAction(
-                action_key=f"{run_id}:enforce_approve",
+                action_key=action_key,
                 pr_run_id=run_id,
                 action_type="approve_pr",
                 status="IN_PROGRESS",
@@ -353,29 +397,127 @@ async def test_stale_external_action_lease_can_be_reclaimed_after_worker_crash(
         )
         session.commit()
 
-    calls = 0
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/demo/pulls/91/reviews" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 9100,
+                        "state": "APPROVED",
+                        "body": f"LGTM\n{marker}",
+                        "html_url": "https://github.com/acme/demo/pull/91#pullrequestreview-9100",
+                    }
+                ],
+            )
+        return httpx.Response(404)
 
-    async def fake_fn() -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
-        return {"remote_id": "rev-9100"}
+    duplicate_calls = 0
 
-    sm = PRStateMachine(
-        session_factory=db_session_factory,
-        git_provider=GitHubProvider(token="t"),
-        policy_engine=PolicyEngine(llm_router=None),
-        reviewer_agent=ReviewerAgent(llm_router=LLMRouter.from_settings(test_settings)),
-        approver_agent=ApproverAgent(llm_router=None),
-        action_stale_lease_seconds=60.0,
-    )
-    details = await sm._execute_idempotent_action(
-        pr_run_id=run_id,
-        mode="enforce",
-        risk_level="LOW",
-        decision="AUTO_APPROVE",
-        action_key=f"{run_id}:enforce_approve",
-        action_type="approve_pr",
-        fn=fake_fn,
-    )
-    assert calls == 1
-    assert details["remote_id"] == "rev-9100"
+    async def should_not_duplicate() -> dict[str, Any]:
+        nonlocal duplicate_calls
+        duplicate_calls += 1
+        return {"remote_id": "duplicate"}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sm = PRStateMachine(
+            session_factory=db_session_factory,
+            git_provider=GitHubProvider(token="t", http_client=client),
+            policy_engine=PolicyEngine(llm_router=None),
+            reviewer_agent=ReviewerAgent(llm_router=LLMRouter.from_settings(test_settings)),
+            approver_agent=ApproverAgent(llm_router=None),
+            action_stale_lease_seconds=60.0,
+        )
+        details = await sm._execute_idempotent_action(
+            pr_run_id=run_id,
+            mode="enforce",
+            risk_level="LOW",
+            decision="AUTO_APPROVE",
+            action_key=action_key,
+            action_type="approve_pr",
+            fn=should_not_duplicate,
+            reconcile_fn=lambda: sm._find_review_dict("acme/demo", 91, marker),
+        )
+        assert duplicate_calls == 0
+        assert details["remote_id"] == "9100"
+        assert details["reconciled"] is True
+
+    with db_session_factory() as session:
+        action_row = session.scalar(
+            select(ExternalAction).where(ExternalAction.action_key == action_key)
+        )
+        assert action_row is not None
+        assert action_row.status == "SUCCEEDED"
+        assert action_row.remote_id == "9100"
+
+
+async def test_stale_external_action_unconfirmed_remotely_marks_manual_reconciliation(
+    test_settings: Settings,
+    db_session_factory,
+) -> None:
+    """If remote state cannot be confirmed after worker crash, mark NEEDS_MANUAL_RECONCILIATION instead of blindly retrying."""
+    with db_session_factory() as session:
+        run = PRRun(
+            provider="github",
+            repo_full_name="acme/demo",
+            pr_number=92,
+            head_sha="sha-92",
+            status=PRRunStatus.DECIDING.value,
+        )
+        session.add(run)
+        session.flush()
+        run_id = run.id
+        action_key = f"{run_id}:enforce_approve"
+        marker = f"<!-- mergegate:idempotency-key:{action_key} -->"
+        session.add(
+            ExternalAction(
+                action_key=action_key,
+                pr_run_id=run_id,
+                action_type="approve_pr",
+                status="IN_PROGRESS",
+                claimed_at=datetime.now(UTC) - timedelta(seconds=300),
+                updated_at=datetime.now(UTC) - timedelta(seconds=300),
+            )
+        )
+        session.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/demo/pulls/92/reviews" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    blind_retry_calls = 0
+
+    async def should_not_blindly_retry() -> dict[str, Any]:
+        nonlocal blind_retry_calls
+        blind_retry_calls += 1
+        return {"remote_id": "dup"}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sm = PRStateMachine(
+            session_factory=db_session_factory,
+            git_provider=GitHubProvider(token="t", http_client=client),
+            policy_engine=PolicyEngine(llm_router=None),
+            reviewer_agent=ReviewerAgent(llm_router=LLMRouter.from_settings(test_settings)),
+            approver_agent=ApproverAgent(llm_router=None),
+            action_stale_lease_seconds=60.0,
+        )
+        with pytest.raises(ExternalActionNeedsReconciliationError):
+            await sm._execute_idempotent_action(
+                pr_run_id=run_id,
+                mode="enforce",
+                risk_level="LOW",
+                decision="AUTO_APPROVE",
+                action_key=action_key,
+                action_type="approve_pr",
+                fn=should_not_blindly_retry,
+                reconcile_fn=lambda: sm._find_review_dict("acme/demo", 92, marker),
+            )
+        assert blind_retry_calls == 0
+
+    with db_session_factory() as session:
+        action_row = session.scalar(
+            select(ExternalAction).where(ExternalAction.action_key == action_key)
+        )
+        assert action_row is not None
+        assert action_row.status == "NEEDS_MANUAL_RECONCILIATION"

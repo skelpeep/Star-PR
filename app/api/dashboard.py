@@ -614,7 +614,7 @@ def build_dashboard_router(
             policy = load_policy_yaml(body.raw_yaml) if body.raw_yaml else PRPolicy()
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Invalid policy YAML: {exc}",
             ) from exc
 
