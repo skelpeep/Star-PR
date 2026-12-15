@@ -55,6 +55,12 @@ def test_match_glob_pattern() -> None:
     assert match_glob_pattern("app/auth/login.py", "auth/**") is False
     assert match_glob_pattern("app/core/security/rbac.py", "**/security/**") is True
     assert match_glob_pattern("security/jwt.py", "**/security/**") is True
+    assert match_glob_pattern("app/security/auth.py", "app/**/security/**") is True
+    assert match_glob_pattern("app/core/security/auth.py", "app/**/security/**") is True
+    assert match_glob_pattern("app_other/security/auth.py", "app/**/security/**") is False
+    assert match_glob_pattern("a/b.py", "a/**/b.py") is True
+    assert match_glob_pattern("a/x/y/b.py", "a/**/b.py") is True
+    assert match_glob_pattern("ab.py", "a/**/b.py") is False
     assert match_glob_pattern("README.md", "*.md") is True
     assert match_glob_pattern("docs/arch/overview.md", "docs/**") is True
     assert match_glob_pattern(".github/workflows/ci.yml", ".github/workflows/**") is True
@@ -108,6 +114,51 @@ def test_deterministic_risk_tiers() -> None:
     policy_change_res = engine.evaluate_deterministic(policy_change_diff, weak_policy)
     assert policy_change_res.final_risk is RiskLevel.HIGH
     assert ".pr-policy.yaml" in policy_change_res.matched_high_risk_paths
+
+    # HIGH via renaming a high-risk file into a low-risk path (previous_filename check)
+    renamed_high_diff = PRDiff(
+        repo_full_name="acme/shop",
+        pr_number=16,
+        head_sha="sha-16",
+        raw_diff="",
+        files=[
+            ChangedFile(
+                filename="docs/notes.md",
+                previous_filename="auth/login.py",
+                status="renamed",
+                additions=1,
+                deletions=1,
+                changes=2,
+            )
+        ],
+        total_additions=1,
+        total_deletions=1,
+    )
+    renamed_high_res = engine.evaluate_deterministic(renamed_high_diff, policy)
+    assert renamed_high_res.final_risk is RiskLevel.HIGH
+    assert "auth/login.py" in renamed_high_res.matched_high_risk_paths
+
+    # MEDIUM via renaming a non-low-risk source file into docs/ (must NOT be classified as LOW)
+    renamed_med_diff = PRDiff(
+        repo_full_name="acme/shop",
+        pr_number=17,
+        head_sha="sha-17",
+        raw_diff="",
+        files=[
+            ChangedFile(
+                filename="docs/helper.md",
+                previous_filename="app/services/helper.py",
+                status="renamed",
+                additions=1,
+                deletions=1,
+                changes=2,
+            )
+        ],
+        total_additions=1,
+        total_deletions=1,
+    )
+    renamed_med_res = engine.evaluate_deterministic(renamed_med_diff, policy)
+    assert renamed_med_res.final_risk is RiskLevel.MEDIUM
 
 
 def test_apply_escalation_only_invariants() -> None:

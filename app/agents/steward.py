@@ -235,7 +235,16 @@ class IsolatedWorkspace:
                     tofile=to_label,
                 )
             )
-            diff_chunks.append("".join(header_lines) + "".join(body))
+            normalized_body: list[str] = []
+            for diff_line in body:
+                if diff_line.endswith("\n"):
+                    normalized_body.append(diff_line)
+                else:
+                    normalized_body.append(f"{diff_line}\n\\ No newline at end of file\n")
+            chunk = "".join(header_lines) + "".join(normalized_body)
+            if chunk and not chunk.endswith("\n"):
+                chunk += "\n"
+            diff_chunks.append(chunk)
 
         return "".join(diff_chunks)
 

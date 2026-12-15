@@ -82,7 +82,11 @@ def load_policy_yaml(raw_yaml: str | None) -> PRPolicy:
     if raw_yaml is None or not raw_yaml.strip():
         return PRPolicy()
 
-    parsed = yaml.safe_load(raw_yaml)
+    try:
+        parsed = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid .pr-policy.yaml syntax: {exc}") from exc
+
     if parsed is None:
         return PRPolicy()
     if not isinstance(parsed, dict):

@@ -283,9 +283,11 @@ class GitHubProvider(GitProvider):
             self._raise_for_error(files_resp)
             batch: list[dict[str, Any]] = files_resp.json()
             for item in batch:
+                prev_name = item.get("previous_filename")
                 files.append(
                     ChangedFile(
                         filename=str(item["filename"]),
+                        previous_filename=str(prev_name) if prev_name else None,
                         status=str(item.get("status", "modified")),
                         additions=int(item.get("additions", 0)),
                         deletions=int(item.get("deletions", 0)),
@@ -339,15 +341,18 @@ class GitHubProvider(GitProvider):
             return None
         self._raise_for_error(resp)
 
-        payload: dict[str, Any] = resp.json()
-        if payload.get("type") != "file":
+        payload: Any = resp.json()
+        if not isinstance(payload, dict) or payload.get("type") != "file":
             return None
 
         content_raw = payload.get("content", "")
         encoding = payload.get("encoding", "")
         if encoding == "base64":
-            decoded_bytes = base64.b64decode(content_raw)
-            return decoded_bytes.decode("utf-8")
+            try:
+                decoded_bytes = base64.b64decode(content_raw)
+                return decoded_bytes.decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                return None
         return str(content_raw)
 
     async def get_ci_status(self, repo_full_name: str, ref: str) -> CIStatus:

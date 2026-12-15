@@ -65,6 +65,16 @@ export function DashboardView({
       color: "bg-rose-500",
       count: riskDist.HIGH ?? 0,
     },
+    ...((riskDist.UNCLASSIFIED ?? 0) > 0
+      ? [
+          {
+            key: "UNCLASSIFIED",
+            label: "UNCLASSIFIED (In Progress / Failed)",
+            color: "bg-slate-500",
+            count: riskDist.UNCLASSIFIED ?? 0,
+          },
+        ]
+      : []),
   ];
 
   const decisionRows = [

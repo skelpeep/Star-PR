@@ -238,3 +238,27 @@ async def test_sandbox_startup_failure_timeout_cancel_and_cleanup_failure(
     assert cleanup_res.succeeded is False
     assert cleanup_res.cleanup_error is not None
     assert audits[-1][0] == "sandbox_cleanup_failed"
+
+    # 5. docker-py ReadTimeout-style exception (not subclassing TimeoutError) is classified as timeout
+    class _FakeReadTimeout(OSError):
+        pass
+
+    class _ReadTimeoutContainer(_FakeContainer):
+        def wait(self, *, timeout: float | None = None) -> dict[str, Any]:
+            raise _FakeReadTimeout("Read timed out")
+
+    rt_container = _ReadTimeoutContainer()
+    rt_runner = SandboxRunner(
+        docker_client=_FakeDockerClient(_FakeContainersManager(rt_container))
+    )
+    rt_res = await rt_runner.run_command(
+        host_workspace=workspace_dir,
+        argv=["pytest"],
+        timeout_seconds=1.0,
+        audit_callback=lambda name, payload: audits.append((name, payload)),
+    )
+    assert rt_res.timed_out is True
+    assert rt_res.exit_code == 124
+    assert rt_container.killed is True
+    assert rt_container.removed is True
+    assert audits[-1][0] == "sandbox_command_timed_out"

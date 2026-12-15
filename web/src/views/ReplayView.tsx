@@ -10,7 +10,12 @@ import {
   ShieldX,
   Square,
 } from "lucide-react";
-import { apiClient, type PRRunItem, type PRRunTimeline } from "../api/client";
+import {
+  ApiHttpError,
+  apiClient,
+  type PRRunItem,
+  type PRRunTimeline,
+} from "../api/client";
 import {
   DecisionBadge,
   ModeBadge,
@@ -24,6 +29,8 @@ interface ReplayViewProps {
   runs: PRRunItem[];
   selectedRunId: string | null;
   onSelectRun: (runId: string) => void;
+  authVersion?: number;
+  onAuthError?: (err: ApiHttpError) => void;
 }
 
 const STATE_PIPELINE = [
@@ -35,7 +42,13 @@ const STATE_PIPELINE = [
   "TERMINAL",
 ] as const;
 
-export function ReplayView({ runs, selectedRunId, onSelectRun }: ReplayViewProps) {
+export function ReplayView({
+  runs,
+  selectedRunId,
+  onSelectRun,
+  authVersion = 0,
+  onAuthError,
+}: ReplayViewProps) {
   const [riskFilter, setRiskFilter] = useState<string>("ALL");
   const [query, setQuery] = useState("");
   const [timeline, setTimeline] = useState<PRRunTimeline | null>(null);
@@ -58,7 +71,10 @@ export function ReplayView({ runs, selectedRunId, onSelectRun }: ReplayViewProps
     return true;
   });
 
-  const activeId = selectedRunId ?? filteredRuns[0]?.id ?? null;
+  const activeId =
+    selectedRunId && filteredRuns.some((r) => r.id === selectedRunId)
+      ? selectedRunId
+      : (filteredRuns[0]?.id ?? null);
 
   useEffect(() => {
     if (!activeId) {
@@ -75,7 +91,11 @@ export function ReplayView({ runs, selectedRunId, onSelectRun }: ReplayViewProps
         if (!cancelled) setTimeline(data);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (cancelled) return;
+        if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
+          onAuthError?.(err);
+        }
+        setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -83,7 +103,7 @@ export function ReplayView({ runs, selectedRunId, onSelectRun }: ReplayViewProps
     return () => {
       cancelled = true;
     };
-  }, [activeId]);
+  }, [activeId, authVersion, onAuthError]);
 
   const stageReached = (stage: string): boolean => {
     if (!timeline) return false;
@@ -93,21 +113,37 @@ export function ReplayView({ runs, selectedRunId, onSelectRun }: ReplayViewProps
 
     if (stage === "RECEIVED") return true;
     if (stage === "POLICY_EVAL") {
-      return actions.has("policy_evaluated") || traceStages.has("POLICY_EVAL");
+      return (
+        currentStatus === "POLICY_EVAL" ||
+        actions.has("policy_evaluated") ||
+        traceStages.has("POLICY_EVAL")
+      );
     }
     if (stage === "REVIEWING") {
-      return actions.has("review_completed") || traceStages.has("REVIEWING");
+      return (
+        currentStatus === "REVIEWING" ||
+        actions.has("review_completed") ||
+        traceStages.has("REVIEWING")
+      );
     }
     if (stage === "STEWARD_FIXING") {
       return (
+        currentStatus === "STEWARD_FIXING" ||
         timeline.run.steward_retries > 0 ||
         traceStages.has("STEWARD_FIXING") ||
+        actions.has("steward_started") ||
+        actions.has("steward_escalated") ||
+        actions.has("steward_escalated_terminal") ||
         actions.has("guardrail_blocked") ||
         actions.has("steward_patch_verified")
       );
     }
     if (stage === "DECIDING") {
-      return actions.has("decision_made") || traceStages.has("DECIDING");
+      return (
+        currentStatus === "DECIDING" ||
+        actions.has("decision_made") ||
+        traceStages.has("DECIDING")
+      );
     }
     if (stage === "TERMINAL") {
       return ["COMPLETED", "ESCALATE_TO_HUMAN", "FAILED"].includes(currentStatus);
@@ -261,11 +297,16 @@ export function ReplayView({ runs, selectedRunId, onSelectRun }: ReplayViewProps
               <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-6">
                 {STATE_PIPELINE.map((stage) => {
                   const reached = stageReached(stage);
+                  const isTerminalStatus = ["COMPLETED", "ESCALATE_TO_HUMAN", "FAILED"].includes(
+                    timeline.run.status,
+                  );
                   const displayLabel =
                     stage === "TERMINAL"
-                      ? timeline.run.status === "ESCALATE_TO_HUMAN"
-                        ? "ESCALATE"
-                        : timeline.run.status
+                      ? !isTerminalStatus
+                        ? "FINAL"
+                        : timeline.run.status === "ESCALATE_TO_HUMAN"
+                          ? "ESCALATE"
+                          : timeline.run.status
                       : stage.replace("_", " ");
                   const isEscalatedTerminal =
                     stage === "TERMINAL" && timeline.run.status === "ESCALATE_TO_HUMAN";

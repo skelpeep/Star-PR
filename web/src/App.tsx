@@ -35,9 +35,20 @@ export default function App() {
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
+  const [authVersion, setAuthVersion] = useState(0);
   const [showTokenBar, setShowTokenBar] = useState(false);
   const [tokenInput, setTokenInput] = useState(() => getStoredApiToken());
   const [apiError, setApiError] = useState<string | null>(null);
+
+  const handleAuthError = useCallback((err: ApiHttpError) => {
+    setAuthRequired(true);
+    setShowTokenBar(true);
+    setApiError(
+      err.status === 401
+        ? "Dashboard API requires a valid Bearer token (401 Unauthorized)."
+        : "Current token lacks permission for this action (403 Forbidden).",
+    );
+  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -48,28 +59,24 @@ export default function App() {
 
       const [s, r] = await Promise.all([
         apiClient.getDashboardSummary(windowDays),
-        apiClient.listRuns({ limit: 50 }),
+        apiClient.listRuns({ days: windowDays, limit: 50 }),
       ]);
       setAuthRequired(false);
       setSummary(s);
       setRuns(r.items);
-      setSelectedRunId((prev) => prev ?? r.items[0]?.id ?? null);
+      setSelectedRunId((prev) =>
+        prev && r.items.some((item) => item.id === prev) ? prev : (r.items[0]?.id ?? null),
+      );
     } catch (err) {
       if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
-        setAuthRequired(true);
-        setShowTokenBar(true);
-        setApiError(
-          err.status === 401
-            ? "Dashboard API requires a valid Bearer token (401 Unauthorized)."
-            : "Current token lacks permission for this action (403 Forbidden).",
-        );
+        handleAuthError(err);
       } else {
         setApiError(err instanceof Error ? err.message : String(err));
       }
     } finally {
       setLoading(false);
     }
-  }, [windowDays]);
+  }, [windowDays, handleAuthError]);
 
   useEffect(() => {
     void loadData();
@@ -78,6 +85,7 @@ export default function App() {
   const handleSaveToken = () => {
     setStoredApiToken(tokenInput);
     setShowTokenBar(false);
+    setAuthVersion((v) => v + 1);
     void loadData();
   };
 
@@ -259,9 +267,16 @@ export default function App() {
               runs={runs}
               selectedRunId={selectedRunId}
               onSelectRun={(id) => setSelectedRunId(id)}
+              authVersion={authVersion}
+              onAuthError={handleAuthError}
             />
           )}
-          {activeTab === "policy" && <PolicyEvalsView />}
+          {activeTab === "policy" && (
+            <PolicyEvalsView
+              authVersion={authVersion}
+              onAuthError={handleAuthError}
+            />
+          )}
         </main>
       </div>
     </div>

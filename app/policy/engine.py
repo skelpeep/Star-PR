@@ -74,7 +74,10 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     length = len(norm)
 
     while idx < length:
-        if norm.startswith("**/", idx):
+        if norm.startswith("/**/", idx):
+            regex_parts.append("(?:/|/.+/)")
+            idx += 4
+        elif norm.startswith("**/", idx):
             regex_parts.append("(?:.+/)?")
             idx += 3
         elif norm.startswith("/**", idx):
@@ -174,11 +177,26 @@ class PolicyEngine:
         effective_high_risk_paths = list(
             dict.fromkeys([*IMMUTABLE_HIGH_RISK_PATHS, *policy.risk_rules.high_risk_paths])
         )
-        for filename in filenames:
-            if any(match_glob_pattern(filename, pat) for pat in effective_high_risk_paths):
-                matched_high_paths.append(filename)
-            if any(match_glob_pattern(filename, pat) for pat in policy.risk_rules.low_risk_paths):
-                matched_low_paths.append(filename)
+        for changed_file in diff.files:
+            candidate_paths = [changed_file.filename]
+            if (
+                changed_file.previous_filename
+                and changed_file.previous_filename != changed_file.filename
+            ):
+                candidate_paths.append(changed_file.previous_filename)
+
+            for candidate in candidate_paths:
+                if (
+                    any(match_glob_pattern(candidate, pat) for pat in effective_high_risk_paths)
+                    and candidate not in matched_high_paths
+                ):
+                    matched_high_paths.append(candidate)
+
+            if all(
+                any(match_glob_pattern(candidate, pat) for pat in policy.risk_rules.low_risk_paths)
+                for candidate in candidate_paths
+            ):
+                matched_low_paths.append(changed_file.filename)
 
         changed_text = _extract_changed_code_lines(diff)
         searchable = f"{pr_title}\n{changed_text}" if pr_title else changed_text

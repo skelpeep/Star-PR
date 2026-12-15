@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -128,13 +129,72 @@ _SKIP_MARKER_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
-def _norm_path(raw: str) -> str:
-    cleaned = raw.strip().replace("\\", "/")
-    if cleaned.startswith(("a/", "b/")):
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+
+def _norm_path(raw: str, *, strip_git_prefix: bool = False) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1]
+    cleaned = cleaned.replace("\\", "/")
+    if strip_git_prefix and cleaned.startswith(("a/", "b/")):
         cleaned = cleaned[2:]
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned.lstrip("/")
+
+
+def _parse_git_diff_header_paths(line: str) -> tuple[str, str]:
+    """Extract (old_path, new_path) from a 'diff --git ...' header, supporting spaces."""
+    rest = line[len("diff --git ") :].strip()
+    if not rest:
+        return "", ""
+
+    if '"' in rest:
+        try:
+            tokens = shlex.split(rest)
+            if len(tokens) >= 2:
+                return (
+                    _norm_path(tokens[0], strip_git_prefix=True),
+                    _norm_path(tokens[1], strip_git_prefix=True),
+                )
+        except ValueError:
+            pass
+
+    if rest.startswith("a/") and " b/" in rest:
+        # Prefer a split point where old and new paths match (handles spaces & embedded ' b/')
+        idx = rest.find(" b/")
+        candidates: list[tuple[str, str]] = []
+        while idx != -1:
+            left = rest[:idx]
+            right = rest[idx + 1 :]
+            candidates.append((left, right))
+            idx = rest.find(" b/", idx + 1)
+        for left, right in candidates:
+            if left[2:] == right[2:]:
+                return (
+                    _norm_path(left, strip_git_prefix=True),
+                    _norm_path(right, strip_git_prefix=True),
+                )
+        left, right = candidates[-1]
+        return (
+            _norm_path(left, strip_git_prefix=True),
+            _norm_path(right, strip_git_prefix=True),
+        )
+
+    parts = rest.split()
+    old_p = _norm_path(parts[0], strip_git_prefix=True) if len(parts) > 0 else ""
+    new_p = _norm_path(parts[1], strip_git_prefix=True) if len(parts) > 1 else old_p
+    return old_p, new_p
+
+
+def _parse_hunk_counts(line: str) -> tuple[int, int] | None:
+    match = _HUNK_HEADER_RE.match(line)
+    if match is None:
+        return None
+    old_count = int(match.group(2)) if match.group(2) is not None else 1
+    new_count = int(match.group(4)) if match.group(4) is not None else 1
+    return old_count, new_count
 
 
 def is_test_file(file_path: str) -> bool:
@@ -157,23 +217,79 @@ def parse_unified_diff(unified_diff: str) -> list[_ParsedFileDiff]:
     """Parse a git-style unified diff into per-file structured change records."""
     files: list[_ParsedFileDiff] = []
     current: _ParsedFileDiff | None = None
+    in_hunk = False
+    has_git_header = False
+    old_remaining = 0
+    new_remaining = 0
 
     for line in unified_diff.splitlines():
+        # Inside a unified diff hunk, content lines always begin with '+', '-', ' ', '\', or ''.
+        # Therefore 'diff --git ' is unambiguously a new file section boundary.
         if line.startswith("diff --git "):
-            parts = line.split()
-            old_p = _norm_path(parts[2]) if len(parts) > 2 else ""
-            new_p = _norm_path(parts[3]) if len(parts) > 3 else old_p
+            old_p, new_p = _parse_git_diff_header_paths(line)
             current = _ParsedFileDiff(old_path=old_p, new_path=new_p)
             files.append(current)
+            in_hunk = False
+            has_git_header = True
+            old_remaining = 0
+            new_remaining = 0
             continue
 
         if current is None:
             if line.startswith("--- "):
-                old_p = _norm_path(line[4:])
+                raw_old = line[4:].split("\t", 1)[0].strip()
+                old_p = "" if raw_old == "/dev/null" else _norm_path(raw_old, strip_git_prefix=True)
                 current = _ParsedFileDiff(old_path=old_p, new_path=old_p)
                 files.append(current)
+                in_hunk = False
+                has_git_header = False
+                old_remaining = 0
+                new_remaining = 0
             continue
 
+        if line.startswith("@@"):
+            current.hunk_headers.append(line)
+            in_hunk = True
+            counts = _parse_hunk_counts(line)
+            if counts is not None:
+                old_remaining, new_remaining = counts
+            else:
+                old_remaining, new_remaining = 0, 0
+            continue
+
+        if in_hunk:
+            # For plain (non-git) unified diffs, a '--- ' after hunk counts reach 0 starts a new file.
+            if (
+                not has_git_header
+                and old_remaining <= 0
+                and new_remaining <= 0
+                and line.startswith("--- ")
+            ):
+                raw_old = line[4:].split("\t", 1)[0].strip()
+                old_p = "" if raw_old == "/dev/null" else _norm_path(raw_old, strip_git_prefix=True)
+                current = _ParsedFileDiff(old_path=old_p, new_path=old_p)
+                files.append(current)
+                in_hunk = False
+                old_remaining = 0
+                new_remaining = 0
+                continue
+
+            if line.startswith("+"):
+                current.added_lines.append(line[1:])
+                if new_remaining > 0:
+                    new_remaining -= 1
+            elif line.startswith("-"):
+                current.removed_lines.append(line[1:])
+                if old_remaining > 0:
+                    old_remaining -= 1
+            elif line.startswith(" ") or line == "":
+                if old_remaining > 0:
+                    old_remaining -= 1
+                if new_remaining > 0:
+                    new_remaining -= 1
+            continue
+
+        # Header section before first '@@' of the current file
         if line.startswith("deleted file mode"):
             current.is_deleted = True
         elif line.startswith("rename from "):
@@ -183,22 +299,16 @@ def parse_unified_diff(unified_diff: str) -> list[_ParsedFileDiff]:
             current.is_renamed = True
             current.rename_to = _norm_path(line[len("rename to ") :])
         elif line.startswith("--- "):
-            raw_old = line[4:].strip()
+            raw_old = line[4:].split("\t", 1)[0].strip()
             if raw_old != "/dev/null":
-                current.old_path = _norm_path(raw_old)
+                current.old_path = _norm_path(raw_old, strip_git_prefix=True)
         elif line.startswith("+++ "):
-            raw_new = line[4:].strip()
+            raw_new = line[4:].split("\t", 1)[0].strip()
             if raw_new == "/dev/null":
                 current.is_deleted = True
                 current.new_path = "/dev/null"
             else:
-                current.new_path = _norm_path(raw_new)
-        elif line.startswith("@@"):
-            current.hunk_headers.append(line)
-        elif line.startswith("+"):
-            current.added_lines.append(line[1:])
-        elif line.startswith("-"):
-            current.removed_lines.append(line[1:])
+                current.new_path = _norm_path(raw_new, strip_git_prefix=True)
 
     return files
 
@@ -225,12 +335,14 @@ class TestTamperingGuardrail:
         checked_files: list[str] = []
 
         for fdiff in parsed_files:
-            path = fdiff.primary_path
+            old_path = fdiff.rename_from or fdiff.old_path
+            new_path = fdiff.rename_to or fdiff.new_path
+            path = new_path if (new_path and new_path != "/dev/null") else old_path
             checked_files.append(path)
 
             # 0. Steward must never modify .pr-policy.yaml
-            if _norm_path(fdiff.old_path) == ".pr-policy.yaml" or _norm_path(
-                fdiff.new_path
+            if _norm_path(old_path) == ".pr-policy.yaml" or _norm_path(
+                new_path
             ) == ".pr-policy.yaml":
                 violations.append(
                     GuardrailViolation(
@@ -243,7 +355,7 @@ class TestTamperingGuardrail:
                 continue
 
             # 1. Dedicated test/coverage config files (pytest.ini, conftest.py, etc.)
-            if is_dedicated_test_config(fdiff.old_path) or is_dedicated_test_config(fdiff.new_path):
+            if is_dedicated_test_config(old_path) or is_dedicated_test_config(new_path):
                 violations.append(
                     GuardrailViolation(
                         category="test_config_modified",
@@ -287,16 +399,16 @@ class TestTamperingGuardrail:
                     )
 
             # 3. Test file checks (deletion, rename, emptying, function/assertion weakening)
-            old_is_test = is_test_file(fdiff.old_path)
-            new_is_test = is_test_file(fdiff.new_path) if fdiff.new_path != "/dev/null" else False
+            old_is_test = is_test_file(old_path)
+            new_is_test = is_test_file(new_path) if new_path != "/dev/null" else False
 
             if old_is_test and fdiff.is_deleted:
                 violations.append(
                     GuardrailViolation(
                         category="test_file_change",
                         rule_id="test_file_deleted",
-                        file=fdiff.old_path,
-                        reason=f"Deleting test file '{fdiff.old_path}' is forbidden",
+                        file=old_path,
+                        reason=f"Deleting test file '{old_path}' is forbidden",
                     )
                 )
                 continue
@@ -306,10 +418,10 @@ class TestTamperingGuardrail:
                     GuardrailViolation(
                         category="test_file_change",
                         rule_id="test_file_renamed",
-                        file=fdiff.rename_from or fdiff.old_path,
+                        file=old_path,
                         reason=(
-                            f"Renaming test file '{fdiff.rename_from or fdiff.old_path}' "
-                            f"to '{fdiff.rename_to or fdiff.new_path}' is forbidden"
+                            f"Renaming test file '{old_path}' "
+                            f"to '{new_path}' is forbidden"
                         ),
                     )
                 )

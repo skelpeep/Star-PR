@@ -88,7 +88,8 @@ async def test_get_pr_diff_post_comment_and_get_file_content() -> None:
                     },
                     {
                         "filename": "README.md",
-                        "status": "modified",
+                        "previous_filename": "docs/OLD_README.md",
+                        "status": "renamed",
                         "additions": 2,
                         "deletions": 0,
                         "changes": 2,
@@ -121,6 +122,19 @@ async def test_get_pr_diff_post_comment_and_get_file_content() -> None:
         if url_path == "/repos/acme/demo/contents/missing.yaml":
             return httpx.Response(404, json={"message": "Not Found"})
 
+        if url_path == "/repos/acme/demo/contents/assets":
+            return httpx.Response(200, json=[{"name": "logo.png", "type": "file"}])
+
+        if url_path == "/repos/acme/demo/contents/assets/logo.png":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(b"\x89PNG\r\n\x1a\n\xff\xfe").decode("ascii"),
+                },
+            )
+
         return httpx.Response(500, json={"message": "Unexpected error"})
 
     transport = httpx.MockTransport(handler)
@@ -135,6 +149,8 @@ async def test_get_pr_diff_post_comment_and_get_file_content() -> None:
         assert diff.head_sha == "sha-555"
         assert "diff --git a/a.py b/a.py" in diff.raw_diff
         assert len(diff.files) == 2
+        assert diff.files[0].previous_filename is None
+        assert diff.files[1].previous_filename == "docs/OLD_README.md"
         assert diff.total_additions == 5
         assert diff.total_deletions == 1
         assert diff.total_changed_lines == 6
@@ -148,6 +164,12 @@ async def test_get_pr_diff_post_comment_and_get_file_content() -> None:
 
         missing = await provider.get_file_content("acme/demo", "missing.yaml", ref="sha-555")
         assert missing is None
+
+        dir_listing = await provider.get_file_content("acme/demo", "assets", ref="sha-555")
+        assert dir_listing is None
+
+        binary_file = await provider.get_file_content("acme/demo", "assets/logo.png", ref="sha-555")
+        assert binary_file is None
 
         with pytest.raises(GitHubAPIError) as exc_info:
             await provider.get_file_content("acme/demo", "boom.yaml", ref="sha-555")

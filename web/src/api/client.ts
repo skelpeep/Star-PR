@@ -207,16 +207,17 @@ export function setStoredApiToken(token: string): void {
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getStoredApiToken();
-  const authHeaders: Record<string, string> = token
-    ? { Authorization: `Bearer ${token}` }
-    : {};
+  const { headers: initHeaders, ...restInit } = init ?? {};
+  const mergedHeaders = new Headers(initHeaders);
+  if (!mergedHeaders.has("Content-Type")) {
+    mergedHeaders.set("Content-Type", "application/json");
+  }
+  if (token && !mergedHeaders.has("Authorization")) {
+    mergedHeaders.set("Authorization", `Bearer ${token}`);
+  }
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders,
-      ...(init?.headers ?? {}),
-    },
-    ...init,
+    ...restInit,
+    headers: mergedHeaders,
   });
   if (!res.ok) {
     const text = await res.text();
@@ -234,11 +235,18 @@ export const apiClient = {
     const qs = days ? `?days=${days}` : "";
     return requestJson<DashboardSummary>(`/api/v1/dashboard/summary${qs}`);
   },
-  listRuns: (params?: { risk_level?: string; status?: string; decision?: string; limit?: number }) => {
+  listRuns: (params?: {
+    risk_level?: string;
+    status?: string;
+    decision?: string;
+    days?: number | null;
+    limit?: number;
+  }) => {
     const q = new URLSearchParams();
     if (params?.risk_level) q.set("risk_level", params.risk_level);
     if (params?.status) q.set("status", params.status);
     if (params?.decision) q.set("decision", params.decision);
+    if (params?.days) q.set("days", String(params.days));
     if (params?.limit) q.set("limit", String(params.limit));
     const qs = q.toString();
     return requestJson<PRRunListResponse>(`/api/v1/runs${qs ? `?${qs}` : ""}`);

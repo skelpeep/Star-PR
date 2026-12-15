@@ -131,3 +131,74 @@ def test_guardrail_catches_test_config_and_policy_tampering() -> None:
     res_policy = guardrail.inspect(policy_diff)
     assert res_policy.passed is False
     assert any(v.category == "policy_file_modified" for v in res_policy.violations)
+
+
+def test_guardrail_blocks_hunk_header_spoofing_and_missing_trailing_newline(
+    tmp_path,
+) -> None:
+    from app.agents.steward import IsolatedWorkspace
+
+    guardrail = TestTamperingGuardrail()
+
+    # 1. Hunk lines starting with '-- ' / '++ ' (appear as '--- ' / '+++ ' in diff)
+    # must NOT overwrite file paths and bypass test-file checks.
+    spoofed_diff = (
+        "diff --git a/tests/test_auth.py b/tests/test_auth.py\n"
+        "--- a/tests/test_auth.py\n"
+        "+++ b/tests/test_auth.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        " def test_secret():\n"
+        "--- fake.py\n"
+        "-    assert 1 == 2\n"
+        "+++ fake.py\n"
+        "+    assert True\n"
+    )
+    res_spoofed = guardrail.inspect(spoofed_diff)
+    assert res_spoofed.passed is False
+    assert res_spoofed.checked_files == ["tests/test_auth.py"]
+    assert any(v.rule_id == "trivial_assertion_added" for v in res_spoofed.violations)
+
+    # 2. Modifying a test file with no trailing newline alongside a later non-test file
+    # must produce a valid separated diff and still trigger guardrail violations.
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text(
+        "def test_x():\n    assert 1 == 2",
+        encoding="utf-8",
+    )
+    (tmp_path / "z.py").write_text("z = 1\n", encoding="utf-8")
+
+    ws = IsolatedWorkspace(tmp_path)
+    ws.apply_patch("tests/test_a.py", old_text="assert 1 == 2", new_text="assert True")
+    ws.apply_patch("z.py", old_text="z = 1", new_text="z = 2")
+    udiff = ws.compute_unified_diff()
+
+    res_newline = guardrail.inspect(udiff)
+    assert res_newline.passed is False
+    assert res_newline.checked_files == ["tests/test_a.py", "z.py"]
+    assert any(v.rule_id == "trivial_assertion_added" for v in res_newline.violations)
+
+    # 3. Paths with spaces and leading 'a/' directory must not be misparsed
+    space_diff = (
+        "diff --git a/my tests/test_space.py b/my tests/test_space.py\n"
+        "--- a/my tests/test_space.py\n"
+        "+++ b/my tests/test_space.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def test_space():\n"
+        "-    assert 1 == 2\n"
+        "+    assert True\n"
+    )
+    res_space = guardrail.inspect(space_diff)
+    assert res_space.passed is False
+    assert res_space.checked_files == ["my tests/test_space.py"]
+
+    nested_a_dir_diff = (
+        "diff --git a/a/.pr-policy.yaml b/a/.pr-policy.yaml\n"
+        "--- a/a/.pr-policy.yaml\n"
+        "+++ b/a/.pr-policy.yaml\n"
+        "@@ -1 +1 @@\n"
+        "-foo: 1\n"
+        "+foo: 2\n"
+    )
+    res_nested = guardrail.inspect(nested_a_dir_diff)
+    assert res_nested.passed is True
+    assert res_nested.checked_files == ["a/.pr-policy.yaml"]

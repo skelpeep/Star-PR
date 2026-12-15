@@ -211,7 +211,7 @@ def test_policy_validate_example_and_evals_endpoints(
         assert any("server security floor" in w for w in v_data["warnings"])
         assert any("enforce" in w for w in v_data["warnings"])
 
-        # 3. Invalid YAML returns valid=False cleanly
+        # 3. Invalid YAML schema AND malformed YAML syntax return valid=False / 422 cleanly (never 500)
         bad_val = client.post(
             "/api/v1/policy/validate",
             json={"raw_yaml": "mode: 'invalid_mode'\n"},
@@ -219,6 +219,20 @@ def test_policy_validate_example_and_evals_endpoints(
         assert bad_val.status_code == 200
         assert bad_val.json()["valid"] is False
         assert bad_val.json()["error"] is not None
+
+        bad_syntax = client.post(
+            "/api/v1/policy/validate",
+            json={"raw_yaml": "mode: [unclosed\n"},
+        )
+        assert bad_syntax.status_code == 200
+        assert bad_syntax.json()["valid"] is False
+        assert bad_syntax.json()["error"] is not None
+
+        bad_eval_syntax = client.post(
+            "/api/v1/evals/run",
+            json={"raw_yaml": "mode: [unclosed\n"},
+        )
+        assert bad_eval_syntax.status_code == 422
 
         # 4. Latest eval report & live shadow backtest
         latest = client.get("/api/v1/evals/latest")
@@ -369,3 +383,7 @@ def test_dashboard_summary_sql_time_window_and_repo_limit(
         assert last_7d["total_tokens"] == 400
         assert last_7d["risk_distribution"]["HIGH"] == 1
         assert last_7d["risk_distribution"]["LOW"] == 0
+
+        runs_7d = client.get("/api/v1/runs", params={"days": 7}).json()
+        assert runs_7d["total"] == 1
+        assert runs_7d["items"][0]["repo_full_name"] == "acme/recent-repo"

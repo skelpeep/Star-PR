@@ -233,6 +233,13 @@ def _truncate_output(raw: bytes | str, max_bytes: int) -> str:
     return data[:max_bytes].decode("utf-8", errors="replace") + "\n...[truncated]"
 
 
+def _is_timeout_exception(exc: BaseException) -> bool:
+    """Detect Python TimeoutError as well as docker-py/requests/urllib3 ReadTimeout errors."""
+    if isinstance(exc, TimeoutError):
+        return True
+    return any("timeout" in cls.__name__.lower() for cls in type(exc).__mro__)
+
+
 class SandboxRunner:
     """Hardened Docker-based isolated command executor with deterministic cleanup & audit hooks."""
 
@@ -356,26 +363,16 @@ class SandboxRunner:
 
         try:
             wait_resp = await asyncio.wait_for(
-                asyncio.to_thread(container.wait, timeout=effective_timeout),
+                asyncio.to_thread(container.wait, timeout=effective_timeout + 5.0),
                 timeout=effective_timeout,
             )
             exit_code = int((wait_resp or {}).get("StatusCode", -1))
-        except TimeoutError:
-            timed_out = True
-            exit_code = 124
-            error_msg = f"Command timed out after {effective_timeout}s"
-            logger.warning(
-                "sandbox_command_timed_out",
-                argv=validated_argv,
-                container_id=container_id,
-                timeout_seconds=effective_timeout,
-            )
         except asyncio.CancelledError:
             cancelled = True
             exit_code = 130
             error_msg = "Command execution cancelled"
-            cleanup_failed, cleanup_error = await asyncio.to_thread(
-                self._cleanup_container, container, kill_first=True
+            cleanup_failed, cleanup_error = await asyncio.shield(
+                asyncio.to_thread(self._cleanup_container, container, kill_first=True)
             )
             duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
             cancel_result = SandboxCommandResult(
@@ -398,8 +395,19 @@ class SandboxRunner:
                 audit_callback("sandbox_command_cancelled", cancel_result.model_dump())
             raise SandboxCancelledError(cancel_result) from None
         except Exception as exc:  # noqa: BLE001
-            error_msg = f"Container wait error: {exc}"
-            logger.error("sandbox_wait_error", argv=validated_argv, error=str(exc))
+            if _is_timeout_exception(exc):
+                timed_out = True
+                exit_code = 124
+                error_msg = f"Command timed out after {effective_timeout}s"
+                logger.warning(
+                    "sandbox_command_timed_out",
+                    argv=validated_argv,
+                    container_id=container_id,
+                    timeout_seconds=effective_timeout,
+                )
+            else:
+                error_msg = f"Container wait error: {exc}"
+                logger.error("sandbox_wait_error", argv=validated_argv, error=str(exc))
 
         if not cancelled:
             try:

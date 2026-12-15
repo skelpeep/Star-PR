@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.approver import ApprovalAction, ApproverAgent
 from app.agents.reviewer import ReviewerAgent, ReviewIssue
-from app.core.llm_router import LLMRouter, ModelTier
+from app.core.llm_router import LLMRouter, ModelTier, TokenBudgetExceededError
 from app.db.models import RiskLevel
 from app.policy.engine import PolicyEngine
 from app.policy.schema import PRPolicy, load_policy_yaml
@@ -102,7 +102,21 @@ def _build_offline_mock_router(case: HistoricalPRCase) -> LLMRouter:
         if msgs and isinstance(msgs[0], dict):
             system_msg = str(msgs[0].get("content", ""))
 
-        if "Reviewer Agent" in system_msg:
+        if "Semantic Risk Classifier" in system_msg:
+            content = json.dumps(
+                {
+                    "risk_level": case.expected_risk.value,
+                    "impact_scope": (
+                        "system_critical"
+                        if case.expected_risk is RiskLevel.HIGH
+                        else ("module" if case.expected_risk is RiskLevel.MEDIUM else "isolated")
+                    ),
+                    "reason": case.human_notes or f"Offline semantic estimate for {case.id}.",
+                    "signals": [f.filename for f in case.files[:3]],
+                }
+            )
+            comp_tokens = 40
+        elif "Reviewer Agent" in system_msg:
             content = json.dumps(
                 {
                     "summary": f"Offline evaluation review for {case.id} ({len(case.simulated_review_issues)} issue(s)).",
@@ -110,6 +124,16 @@ def _build_offline_mock_router(case: HistoricalPRCase) -> LLMRouter:
                 }
             )
             comp_tokens = 45 + 25 * len(case.simulated_review_issues)
+        elif "adjudicating a boundary MEDIUM-risk PR" in system_msg:
+            content = json.dumps(
+                {
+                    "decision": case.expected_decision,
+                    "summary": f"Offline boundary adjudication for {case.id}.",
+                    "reasons": [case.human_notes or "Boundary adjudication in offline mock mode."],
+                    "human_review_checklist": [],
+                }
+            )
+            comp_tokens = 50
         else:
             content = json.dumps(
                 {
@@ -183,46 +207,65 @@ async def run_offline_eval(
             pending_checks=1 if case.ci_state == "pending" else 0,
         )
 
-        policy_res = await policy_engine.evaluate(
-            diff=diff,
-            policy=active_policy,
-            pr_title=case.title,
-            pr_run_id=f"eval-{case.id}",
-            use_semantic_classifier=use_semantic_classifier,
-        )
-        review_res = await reviewer.review(
-            diff=diff,
-            policy_result=policy_res,
-            pr_title=case.title,
-            pr_run_id=f"eval-{case.id}",
-        )
-        approver_res = await approver.decide(
-            diff=diff,
-            policy=active_policy,
-            policy_result=policy_res,
-            review_report=review_res.output,
-            ci_status=ci_status,
-            pr_run_id=f"eval-{case.id}",
-            use_llm=use_approver_llm,
-        )
+        used_tokens = 0
+        p_tok = 0
+        c_tok = 0
+        cost_usd = 0.0
+        predicted_risk = policy_engine.evaluate_deterministic(
+            diff, active_policy, pr_title=case.title
+        ).final_risk
+        predicted_decision: ApprovalAction = "ESCALATE_TO_HUMAN"
+
+        try:
+            policy_res = await policy_engine.evaluate(
+                diff=diff,
+                policy=active_policy,
+                pr_title=case.title,
+                pr_run_id=f"eval-{case.id}",
+                use_semantic_classifier=use_semantic_classifier,
+                used_tokens=used_tokens,
+            )
+            predicted_risk = policy_res.final_risk
+            if policy_res.llm_usage is not None:
+                used_tokens += policy_res.llm_usage.total_tokens
+                p_tok += policy_res.llm_usage.prompt_tokens
+                c_tok += policy_res.llm_usage.completion_tokens
+                cost_usd = round(cost_usd + policy_res.llm_usage.cost_usd, 8)
+
+            review_res = await reviewer.review(
+                diff=diff,
+                policy_result=policy_res,
+                pr_title=case.title,
+                pr_run_id=f"eval-{case.id}",
+                used_tokens=used_tokens,
+                token_budget=active_policy.limits.max_tokens_per_pr,
+            )
+            used_tokens += review_res.llm_response.usage.total_tokens
+            p_tok += review_res.llm_response.usage.prompt_tokens
+            c_tok += review_res.llm_response.usage.completion_tokens
+            cost_usd = round(cost_usd + review_res.llm_response.usage.cost_usd, 8)
+
+            approver_res = await approver.decide(
+                diff=diff,
+                policy=active_policy,
+                policy_result=policy_res,
+                review_report=review_res.output,
+                ci_status=ci_status,
+                pr_run_id=f"eval-{case.id}",
+                used_tokens=used_tokens,
+                use_llm=use_approver_llm,
+            )
+            predicted_decision = approver_res.decision.decision
+            if approver_res.llm_response is not None:
+                used_tokens += approver_res.llm_response.usage.total_tokens
+                p_tok += approver_res.llm_response.usage.prompt_tokens
+                c_tok += approver_res.llm_response.usage.completion_tokens
+                cost_usd = round(cost_usd + approver_res.llm_response.usage.cost_usd, 8)
+        except TokenBudgetExceededError:
+            predicted_decision = "ESCALATE_TO_HUMAN"
 
         latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
 
-        p_tok = (policy_res.llm_usage.prompt_tokens if policy_res.llm_usage else 0) + (
-            review_res.llm_response.usage.prompt_tokens
-        ) + (approver_res.llm_response.usage.prompt_tokens if approver_res.llm_response else 0)
-        c_tok = (policy_res.llm_usage.completion_tokens if policy_res.llm_usage else 0) + (
-            review_res.llm_response.usage.completion_tokens
-        ) + (approver_res.llm_response.usage.completion_tokens if approver_res.llm_response else 0)
-        cost_usd = round(
-            (policy_res.llm_usage.cost_usd if policy_res.llm_usage else 0.0)
-            + review_res.llm_response.usage.cost_usd
-            + (approver_res.llm_response.usage.cost_usd if approver_res.llm_response else 0.0),
-            8,
-        )
-
-        predicted_risk = policy_res.final_risk
-        predicted_decision = approver_res.decision.decision
         risk_correct = predicted_risk is case.expected_risk
         decision_correct = predicted_decision == case.expected_decision
         false_positive = (

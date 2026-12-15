@@ -264,3 +264,57 @@ async def test_approver_steward_escalation_and_boundary_medium(test_settings: Se
     )
     assert res_boundary.decision.decision == "REQUEST_CHANGES"
     assert res_boundary.decision.used_llm is True
+
+
+async def test_approver_high_risk_never_falls_through_to_medium_when_require_human_disabled() -> (
+    None
+):
+    from app.policy.schema import ApprovalPolicy
+
+    approver = ApproverAgent(llm_router=None)
+    policy = PRPolicy(
+        approvals=ApprovalPolicy(
+            require_human_on_high_risk=False,
+            auto_approve_medium_risk=True,
+        )
+    )
+    high_policy_res = PolicyEvaluationResult(
+        final_risk=RiskLevel.HIGH,
+        deterministic_risk=RiskLevel.HIGH,
+        review_depth="deep",
+        matched_high_risk_paths=["auth/login.py"],
+        reasons=["Matched high-risk paths: auth/login.py"],
+    )
+    clean_report = ReviewReport(
+        summary="No findings.",
+        risk_level=RiskLevel.HIGH,
+        review_depth="deep",
+        issues=[],
+    )
+
+    # Clean HIGH-risk PR with green CI must STILL escalate with risk:high (never AUTO_APPROVE)
+    res_clean = await approver.decide(
+        diff=_sample_diff("auth/login.py", 10),
+        policy=policy,
+        policy_result=high_policy_res,
+        review_report=clean_report,
+        ci_status=CIStatus(state="success", total_checks=1, passed_checks=1),
+        use_llm=False,
+    )
+    assert res_clean.decision.decision == "ESCALATE_TO_HUMAN"
+    assert res_clean.decision.risk_level is RiskLevel.HIGH
+    assert "risk:high" in res_clean.decision.recommended_labels
+    assert "risk:medium" not in res_clean.decision.recommended_labels
+    assert len(res_clean.decision.human_review_checklist) >= 1
+
+    # Failing CI on HIGH-risk PR with require_human_on_high_risk=False -> REQUEST_CHANGES + risk:high
+    res_fail = await approver.decide(
+        diff=_sample_diff("auth/login.py", 10),
+        policy=policy,
+        policy_result=high_policy_res,
+        review_report=clean_report,
+        ci_status=CIStatus(state="failure", total_checks=1, failed_checks=1),
+        use_llm=False,
+    )
+    assert res_fail.decision.decision == "REQUEST_CHANGES"
+    assert "risk:high" in res_fail.decision.recommended_labels

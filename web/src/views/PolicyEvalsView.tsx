@@ -1,13 +1,19 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Play, Shield, Sparkles } from "lucide-react";
 import {
+  ApiHttpError,
   apiClient,
   type EvalSummaryReport,
   type PolicyValidateResponse,
 } from "../api/client";
 import { DecisionBadge, RiskBadge } from "../components/Badges";
 
-export function PolicyEvalsView() {
+interface PolicyEvalsViewProps {
+  authVersion?: number;
+  onAuthError?: (err: ApiHttpError) => void;
+}
+
+export function PolicyEvalsView({ authVersion = 0, onAuthError }: PolicyEvalsViewProps) {
   const [yamlText, setYamlText] = useState("");
   const [sourceLabel, setSourceLabel] = useState(
     ".pr-policy.example.yaml (local example template)",
@@ -22,25 +28,43 @@ export function PolicyEvalsView() {
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
-      apiClient.getPolicyExample().catch(() => null),
-      apiClient.getLatestEvalReport().catch(() => null),
-    ]).then(([policyEx, latestEval]) => {
+    setError(null);
+    Promise.allSettled([
+      apiClient.getPolicyExample(),
+      apiClient.getLatestEvalReport(),
+    ]).then(([policyResult, evalResult]) => {
       if (cancelled) return;
-      if (policyEx) {
+      let firstError: unknown = null;
+
+      if (policyResult.status === "fulfilled") {
+        const policyEx = policyResult.value;
         setYamlText(policyEx.raw_yaml);
         setSourceLabel(policyEx.source_label);
         setImmutablePaths(policyEx.immutable_high_risk_paths);
         setServerFloor(policyEx.server_enforce_forbid_test_deletion);
+      } else {
+        firstError = policyResult.reason;
       }
-      if (latestEval) {
-        setEvalReport(latestEval);
+
+      if (evalResult.status === "fulfilled") {
+        setEvalReport(evalResult.value);
+      } else if (
+        !(evalResult.reason instanceof ApiHttpError && evalResult.reason.status === 404)
+      ) {
+        firstError = firstError ?? evalResult.reason;
+      }
+
+      if (firstError instanceof ApiHttpError && (firstError.status === 401 || firstError.status === 403)) {
+        onAuthError?.(firstError);
+        setError(firstError.message);
+      } else if (firstError) {
+        setError(firstError instanceof Error ? firstError.message : String(firstError));
       }
     });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [authVersion, onAuthError]);
 
   const handleValidate = async () => {
     setValidating(true);
@@ -49,6 +73,9 @@ export function PolicyEvalsView() {
       const res = await apiClient.validatePolicy(yamlText);
       setValidation(res);
     } catch (err) {
+      if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
+        onAuthError?.(err);
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setValidating(false);
@@ -65,6 +92,9 @@ export function PolicyEvalsView() {
       const report = await apiClient.runShadowEval(yamlText);
       setEvalReport(report);
     } catch (err) {
+      if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
+        onAuthError?.(err);
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunningEval(false);

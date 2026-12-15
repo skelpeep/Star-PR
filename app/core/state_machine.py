@@ -126,6 +126,7 @@ class PRStateMachine:
         self._use_semantic_classifier = use_semantic_classifier
         self._use_approver_llm = use_approver_llm
         self._run_locks: dict[str, asyncio.Lock] = {}
+        self._run_lock_waiters: dict[str, int] = {}
 
     def _lock_for(self, pr_run_id: str) -> asyncio.Lock:
         lock = self._run_locks.get(pr_run_id)
@@ -334,10 +335,42 @@ class PRStateMachine:
             summary_md = str(details.get("summary_markdown") or decision.summary)
             return decision, summary_md
 
+    def _load_persisted_steward_escalation_for_recovery(
+        self, pr_run_id: str
+    ) -> tuple[str, str | None] | None:
+        """If a FAILED run halted during Steward escalation dispatch, recover its markdown."""
+        with self._session_factory() as session:
+            audits = session.scalars(
+                select(AuditLog)
+                .where(
+                    AuditLog.pr_run_id == pr_run_id,
+                    AuditLog.action == "steward_escalated",
+                )
+                .order_by(AuditLog.created_at.desc())
+            ).all()
+            if not audits or not audits[0].details:
+                return None
+            details = audits[0].details
+            esc_md = details.get("escalation_markdown")
+            if not isinstance(esc_md, str) or not esc_md.strip():
+                return None
+            reason = details.get("escalation_reason")
+            return esc_md, (str(reason) if reason is not None else None)
+
     async def execute(self, pr_run_id: str) -> StateMachineResult:
         """Execute (or recover) the full governance state machine under a per-run execution lock."""
-        async with self._lock_for(pr_run_id):
-            return await self._execute_locked(pr_run_id)
+        lock = self._lock_for(pr_run_id)
+        self._run_lock_waiters[pr_run_id] = self._run_lock_waiters.get(pr_run_id, 0) + 1
+        try:
+            async with lock:
+                return await self._execute_locked(pr_run_id)
+        finally:
+            remaining = self._run_lock_waiters.get(pr_run_id, 1) - 1
+            if remaining <= 0:
+                self._run_lock_waiters.pop(pr_run_id, None)
+                self._run_locks.pop(pr_run_id, None)
+            else:
+                self._run_lock_waiters[pr_run_id] = remaining
 
     async def _execute_locked(self, pr_run_id: str) -> StateMachineResult:
         bind_pr_run_id(pr_run_id)
@@ -364,8 +397,10 @@ class PRStateMachine:
             pr_title = run.title
             persisted_mode = run.mode
             persisted_risk = run.risk_level or "HIGH"
+            persisted_used_tokens = run.total_prompt_tokens + run.total_completion_tokens
 
-        # Recovery-oriented retry: if FAILED occurred after DECIDING, resume only pending external actions
+        # Recovery-oriented retry: if FAILED occurred after DECIDING or Steward escalation,
+        # resume only pending external actions without re-running LLM stages.
         if was_failed:
             recovered = self._load_persisted_decision_for_recovery(pr_run_id)
             if recovered is not None:
@@ -428,13 +463,64 @@ class PRStateMachine:
                     self._mark_failed(pr_run_id, str(exc))
                     raise
 
+            recovered_steward = self._load_persisted_steward_escalation_for_recovery(pr_run_id)
+            if recovered_steward is not None:
+                esc_md, esc_reason = recovered_steward
+                logger.info(
+                    "state_machine_recovering_from_failed_steward_escalation",
+                    reason=esc_reason,
+                    mode=persisted_mode,
+                )
+                try:
+                    esc_comment_id, esc_labels = await self._dispatch_steward_escalation_actions(
+                        pr_run_id=pr_run_id,
+                        repo_full_name=repo_full_name,
+                        pr_number=pr_number,
+                        mode=persisted_mode,
+                        risk_level=persisted_risk,
+                        escalation_markdown=esc_md,
+                    )
+                    with self._session_factory() as session:
+                        run = session.get(PRRun, pr_run_id)
+                        assert run is not None
+                        run.status = PRRunStatus.ESCALATE_TO_HUMAN.value
+                        run.decision = PRRunStatus.ESCALATE_TO_HUMAN.value
+                        session.add(
+                            AuditLog(
+                                pr_run_id=pr_run_id,
+                                actor="steward",
+                                action="steward_escalated_terminal",
+                                mode=persisted_mode,
+                                risk_level=persisted_risk,
+                                decision=PRRunStatus.ESCALATE_TO_HUMAN.value,
+                                details={
+                                    "recovered_from_failed": True,
+                                    "escalation_reason": esc_reason,
+                                    "comment_id": esc_comment_id,
+                                    "applied_labels": esc_labels,
+                                },
+                            )
+                        )
+                        session.commit()
+                    return StateMachineResult(
+                        pr_run_id=pr_run_id,
+                        status=PRRunStatus.ESCALATE_TO_HUMAN,
+                        mode=persisted_mode,
+                        recovered_from_failed=True,
+                        comment_id=esc_comment_id,
+                        applied_labels=esc_labels,
+                    )
+                except Exception as exc:
+                    self._mark_failed(pr_run_id, str(exc))
+                    raise
+
         with self._session_factory() as session:
             run = session.get(PRRun, pr_run_id)
             assert run is not None
             run.status = PRRunStatus.POLICY_EVAL.value
             session.commit()
 
-        used_tokens = 0
+        used_tokens = persisted_used_tokens
         try:
             # 1. POLICY_EVAL: Fetch diff, trusted policy (base_sha/base_branch), and remote CI
             diff = await self._git_provider.get_pr_diff(repo_full_name, pr_number)
@@ -534,6 +620,7 @@ class PRStateMachine:
             )
 
             # 3. STEWARD_FIXING (conditional): auto-fixable issues or CI failure
+            effective_diff = diff
             steward_outcome: StewardOutcome | None = None
             should_invoke_steward = (
                 policy.steward.enabled
@@ -577,7 +664,8 @@ class PRStateMachine:
                     steward_outcome.total_prompt_tokens + steward_outcome.total_completion_tokens
                 )
 
-                total_tokens_after_steward, total_cost_after_steward = (
+                esc_md_persisted: str | None = None
+                total_tokens_after_steward, total_cost_after_steward, esc_md_persisted = (
                     self._persist_steward_results(
                         pr_run_id=pr_run_id,
                         mode=policy.mode,
@@ -589,7 +677,7 @@ class PRStateMachine:
 
                 # Immediate termination on Steward escalation: DO NOT enter DECIDING / ApproverAgent
                 if steward_outcome.status == "ESCALATE_TO_HUMAN":
-                    esc_md = _render_steward_escalation_markdown(
+                    esc_md = esc_md_persisted or _render_steward_escalation_markdown(
                         pr_run_id=pr_run_id,
                         mode=policy.mode,
                         risk_level=policy_result.final_risk.value,
@@ -597,37 +685,14 @@ class PRStateMachine:
                         total_tokens=total_tokens_after_steward,
                         total_cost_usd=total_cost_after_steward,
                     )
-                    esc_key = f"{pr_run_id}:steward_escalation_comment"
-                    esc_res = await self._execute_idempotent_action(
+                    esc_comment_id, esc_labels = await self._dispatch_steward_escalation_actions(
                         pr_run_id=pr_run_id,
+                        repo_full_name=repo_full_name,
+                        pr_number=pr_number,
                         mode=policy.mode,
                         risk_level=policy_result.final_risk.value,
-                        decision="ESCALATE_TO_HUMAN",
-                        action_key=esc_key,
-                        action_type="post_comment",
-                        fn=lambda: self._post_comment_dict(
-                            repo_full_name,
-                            pr_number,
-                            f"{esc_md}\n<!-- mergegate:idempotency-key:{esc_key} -->",
-                        ),
+                        escalation_markdown=esc_md,
                     )
-                    esc_labels: list[str] = []
-                    if policy.mode == "enforce":
-                        desired = [
-                            "mergegate:needs-human-review",
-                            f"risk:{policy_result.final_risk.value.lower()}",
-                        ]
-                        lbl_key = f"{pr_run_id}:labels:{','.join(sorted(desired))}"
-                        lbl_res = await self._execute_idempotent_action(
-                            pr_run_id=pr_run_id,
-                            mode=policy.mode,
-                            risk_level=policy_result.final_risk.value,
-                            decision="ESCALATE_TO_HUMAN",
-                            action_key=lbl_key,
-                            action_type="add_labels",
-                            fn=lambda: self._add_labels_dict(repo_full_name, pr_number, desired),
-                        )
-                        esc_labels = list(lbl_res.get("labels", desired))
 
                     with self._session_factory() as session:
                         run = session.get(PRRun, pr_run_id)
@@ -644,7 +709,7 @@ class PRStateMachine:
                                 decision=PRRunStatus.ESCALATE_TO_HUMAN.value,
                                 details={
                                     "escalation_reason": steward_outcome.escalation_reason,
-                                    "comment_id": esc_res.get("remote_id"),
+                                    "comment_id": esc_comment_id,
                                     "applied_labels": esc_labels,
                                 },
                             )
@@ -663,24 +728,30 @@ class PRStateMachine:
                         ci_status=ci_status,
                         review_report=review_report,
                         steward_outcome=steward_outcome,
-                        comment_id=str(esc_res.get("remote_id", "")) or None,
+                        comment_id=esc_comment_id,
                         applied_labels=esc_labels,
                     )
 
                 # If Steward produced a verified patch, re-review updated diff before DECIDING
                 if steward_outcome.status == "FIXED" and steward_outcome.exported_patch:
+                    combined_diff_text = (
+                        f"{diff.raw_diff}\n\n# Steward verified patch:\n{steward_outcome.exported_patch}"
+                        if diff.raw_diff.strip()
+                        else steward_outcome.exported_patch
+                    )
                     updated_diff = PRDiff(
                         repo_full_name=diff.repo_full_name,
                         pr_number=diff.pr_number,
                         head_sha=diff.head_sha,
-                        raw_diff=steward_outcome.exported_patch,
+                        raw_diff=combined_diff_text,
                         files=diff.files,
                         total_additions=diff.total_additions,
                         total_deletions=diff.total_deletions,
                     )
+                    effective_diff = updated_diff
                     review_report, used_tokens = await self._run_reviewer_stage(
                         pr_run_id=pr_run_id,
-                        diff=updated_diff,
+                        diff=effective_diff,
                         policy=policy,
                         policy_result=policy_result,
                         pr_title=pr_title,
@@ -701,7 +772,7 @@ class PRStateMachine:
                 session.commit()
 
             approver_res = await self._approver.decide(
-                diff=diff,
+                diff=effective_diff,
                 policy=policy,
                 policy_result=policy_result,
                 review_report=review_report,
@@ -945,6 +1016,49 @@ class PRStateMachine:
 
         return report, updated_used
 
+    async def _dispatch_steward_escalation_actions(
+        self,
+        *,
+        pr_run_id: str,
+        repo_full_name: str,
+        pr_number: int,
+        mode: str,
+        risk_level: str,
+        escalation_markdown: str,
+    ) -> tuple[str | None, list[str]]:
+        esc_key = f"{pr_run_id}:steward_escalation_comment"
+        esc_res = await self._execute_idempotent_action(
+            pr_run_id=pr_run_id,
+            mode=mode,
+            risk_level=risk_level,
+            decision="ESCALATE_TO_HUMAN",
+            action_key=esc_key,
+            action_type="post_comment",
+            fn=lambda: self._post_comment_dict(
+                repo_full_name,
+                pr_number,
+                f"{escalation_markdown}\n<!-- mergegate:idempotency-key:{esc_key} -->",
+            ),
+        )
+        esc_labels: list[str] = []
+        if mode == "enforce":
+            desired = [
+                "mergegate:needs-human-review",
+                f"risk:{risk_level.lower()}",
+            ]
+            lbl_key = f"{pr_run_id}:labels:{','.join(sorted(desired))}"
+            lbl_res = await self._execute_idempotent_action(
+                pr_run_id=pr_run_id,
+                mode=mode,
+                risk_level=risk_level,
+                decision="ESCALATE_TO_HUMAN",
+                action_key=lbl_key,
+                action_type="add_labels",
+                fn=lambda: self._add_labels_dict(repo_full_name, pr_number, desired),
+            )
+            esc_labels = list(lbl_res.get("labels", desired))
+        return str(esc_res.get("remote_id", "")) or None, esc_labels
+
     def _persist_steward_results(
         self,
         *,
@@ -953,7 +1067,7 @@ class PRStateMachine:
         risk_level: str,
         steward_outcome: StewardOutcome,
         sandbox_events: list[tuple[str, dict[str, Any]]],
-    ) -> tuple[int, float]:
+    ) -> tuple[int, float, str | None]:
         with self._session_factory() as session:
             run = session.get(PRRun, pr_run_id)
             assert run is not None
@@ -1010,6 +1124,26 @@ class PRStateMachine:
                     )
                 )
 
+            esc_md: str | None = None
+            if steward_outcome.status == "ESCALATE_TO_HUMAN":
+                esc_md = _render_steward_escalation_markdown(
+                    pr_run_id=pr_run_id,
+                    mode=mode,
+                    risk_level=risk_level,
+                    steward_outcome=steward_outcome,
+                    total_tokens=total_tokens_all,
+                    total_cost_usd=total_cost_all,
+                )
+
+            steward_details: dict[str, Any] = {
+                "attempts_used": steward_outcome.attempts_used,
+                "status": steward_outcome.status,
+                "escalation_reason": steward_outcome.escalation_reason,
+                "summary": steward_outcome.summary,
+            }
+            if esc_md is not None:
+                steward_details["escalation_markdown"] = esc_md
+
             session.add(
                 AuditLog(
                     pr_run_id=pr_run_id,
@@ -1021,13 +1155,8 @@ class PRStateMachine:
                     ),
                     mode=mode,
                     risk_level=risk_level,
-                    details={
-                        "attempts_used": steward_outcome.attempts_used,
-                        "status": steward_outcome.status,
-                        "escalation_reason": steward_outcome.escalation_reason,
-                        "summary": steward_outcome.summary,
-                    },
+                    details=steward_details,
                 )
             )
             session.commit()
-            return total_tokens_all, total_cost_all
+            return total_tokens_all, total_cost_all, esc_md

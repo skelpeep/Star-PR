@@ -381,6 +381,7 @@ def build_dashboard_router(
         decision: str | None = Query(default=None),
         mode: str | None = Query(default=None),
         repo: str | None = Query(default=None),
+        days: int | None = Query(default=None, ge=1, le=365),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> PRRunListResponse:
@@ -403,6 +404,10 @@ def build_dashboard_router(
         if repo:
             stmt = stmt.where(PRRun.repo_full_name == repo)
             count_stmt = count_stmt.where(PRRun.repo_full_name == repo)
+        if days is not None:
+            cutoff = datetime.now(UTC) - timedelta(days=days)
+            stmt = stmt.where(PRRun.created_at >= cutoff)
+            count_stmt = count_stmt.where(PRRun.created_at >= cutoff)
 
         stmt = stmt.order_by(PRRun.created_at.desc()).offset(offset).limit(limit)
 

@@ -8,6 +8,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agents.approver import ApproverAgent
@@ -111,10 +112,38 @@ def _ci_delivery_already_audited(session: Session, pr_run_id: str, delivery_id: 
     audits = session.scalars(
         select(AuditLog).where(
             AuditLog.pr_run_id == pr_run_id,
-            AuditLog.action == "ci_event_received",
+            AuditLog.action.in_(("ci_event_received", "pr_received")),
         )
     ).all()
     return any((a.details or {}).get("delivery_id") == delivery_id for a in audits)
+
+
+def _was_deferred_for_incomplete_ci(session: Session, run: PRRun) -> bool:
+    """Return True if an ESCALATE_TO_HUMAN run was deferred solely because remote CI was pending/unknown."""
+    if run.status != PRRunStatus.ESCALATE_TO_HUMAN.value:
+        return False
+    if run.risk_level == "HIGH":
+        return False
+
+    audits = session.scalars(
+        select(AuditLog)
+        .where(AuditLog.pr_run_id == run.id)
+        .order_by(AuditLog.created_at.asc())
+    ).all()
+    blocking_actions = {
+        "steward_escalated",
+        "steward_escalated_terminal",
+        "guardrail_blocked",
+        "token_budget_exceeded",
+    }
+    if any(a.action in blocking_actions for a in audits):
+        return False
+
+    ci_audits = [a for a in audits if a.action == "ci_status_fetched" and a.details]
+    if not ci_audits:
+        return False
+    last_ci_state = str(ci_audits[-1].details.get("state", "")).lower()
+    return last_ci_state in {"pending", "unknown"}
 
 
 def create_app(
@@ -223,20 +252,25 @@ def create_app(
         *,
         allow_shared_delivery_id: bool,
     ) -> WebhookAckResponse:
+        scoped_delivery = (
+            f"{event.delivery_id}#pr{event.pr_number}"
+            if (allow_shared_delivery_id and event.delivery_id)
+            else event.delivery_id
+        )
+
         with session_factory() as session:
-            if not allow_shared_delivery_id:
-                by_delivery = _find_by_delivery(session, event.delivery_id)
-                if by_delivery is not None:
-                    bind_pr_run_id(by_delivery.id)
-                    return WebhookAckResponse(
-                        status="duplicate",
-                        pr_run_id=by_delivery.id,
-                        pr_run_ids=[by_delivery.id],
-                        repo_full_name=by_delivery.repo_full_name,
-                        pr_number=by_delivery.pr_number,
-                        head_sha=by_delivery.head_sha,
-                        mode=by_delivery.mode,
-                    )
+            by_delivery = _find_by_delivery(session, scoped_delivery)
+            if by_delivery is not None:
+                bind_pr_run_id(by_delivery.id)
+                return WebhookAckResponse(
+                    status="duplicate",
+                    pr_run_id=by_delivery.id,
+                    pr_run_ids=[by_delivery.id],
+                    repo_full_name=by_delivery.repo_full_name,
+                    pr_number=by_delivery.pr_number,
+                    head_sha=by_delivery.head_sha,
+                    mode=by_delivery.mode,
+                )
 
             existing = _find_by_commit(session, event)
             if existing is not None:
@@ -254,6 +288,12 @@ def create_app(
                             head_sha=existing.head_sha,
                             mode=existing.mode,
                         )
+                    can_recheck_ci = (
+                        existing.status not in TERMINAL_STATUSES
+                        or _was_deferred_for_incomplete_ci(session, existing)
+                    )
+                    if existing.status in TERMINAL_STATUSES and can_recheck_ci:
+                        existing.status = PRRunStatus.RECEIVED.value
                     session.add(
                         AuditLog(
                             pr_run_id=existing.id,
@@ -266,6 +306,7 @@ def create_app(
                                 "ci_conclusion": event.ci_conclusion,
                                 "delivery_id": event.delivery_id,
                                 "head_sha": event.head_sha,
+                                "recheck_triggered": can_recheck_ci,
                             },
                         )
                     )
@@ -276,7 +317,7 @@ def create_app(
                         ci_conclusion=event.ci_conclusion,
                         existing_status=existing.status,
                     )
-                    if existing.status not in TERMINAL_STATUSES:
+                    if can_recheck_ci:
                         _schedule_run(background_tasks, existing.id)
                         return WebhookAckResponse(
                             status="accepted",
@@ -315,11 +356,6 @@ def create_app(
                     mode=existing.mode,
                 )
 
-            scoped_delivery = (
-                f"{event.delivery_id}#pr{event.pr_number}"
-                if (allow_shared_delivery_id and event.delivery_id)
-                else event.delivery_id
-            )
             pr_run = PRRun(
                 provider=event.provider,
                 repo_full_name=event.repo_full_name,
@@ -335,7 +371,25 @@ def create_app(
                 status=PRRunStatus.RECEIVED.value,
             )
             session.add(pr_run)
-            session.flush()
+            try:
+                session.flush()
+            except IntegrityError:
+                session.rollback()
+                concurrent = _find_by_delivery(session, scoped_delivery) or _find_by_commit(
+                    session, event
+                )
+                if concurrent is not None:
+                    bind_pr_run_id(concurrent.id)
+                    return WebhookAckResponse(
+                        status="duplicate",
+                        pr_run_id=concurrent.id,
+                        pr_run_ids=[concurrent.id],
+                        repo_full_name=concurrent.repo_full_name,
+                        pr_number=concurrent.pr_number,
+                        head_sha=concurrent.head_sha,
+                        mode=concurrent.mode,
+                    )
+                raise
 
             session.add(
                 AuditLog(

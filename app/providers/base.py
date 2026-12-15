@@ -11,6 +11,7 @@ class ChangedFile(BaseModel):
     """Metadata and patch for a single file modified in a pull request."""
 
     filename: str
+    previous_filename: str | None = None
     status: str = "modified"
     additions: int = 0
     deletions: int = 0

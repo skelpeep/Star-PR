@@ -196,70 +196,18 @@ class ApproverAgent(BaseAgent):
 
         # Gate 2: HIGH risk PRs NEVER auto-approve when require_human_on_high_risk is enabled
         if risk is RiskLevel.HIGH and policy.approvals.require_human_on_high_risk:
-            reasons.append("HIGH-risk PR requires mandatory human deep review.")
-            reasons.extend(policy_result.reasons)
-            if review_report.blocking_issues_count > 0:
-                reasons.append(
-                    f"Reviewer reported {review_report.blocking_issues_count} blocking issue(s)."
-                )
-            if ci_status.state != "success":
-                reasons.append(f"Remote CI status is '{ci_status.state}'.")
-
-            checklist = _build_deterministic_checklist(
+            return await self._escalate_high_risk(
                 diff=diff,
+                policy=policy,
                 policy_result=policy_result,
                 review_report=review_report,
+                ci_status=ci_status,
                 steward_outcome=steward_outcome,
+                pr_run_id=pr_run_id,
+                used_tokens=used_tokens,
+                use_llm=use_llm,
+                lead_reason="HIGH-risk PR requires mandatory human deep review.",
             )
-            summary = (
-                "High-risk change pre-reviewed by MergeGate. Auto-approval is forbidden; "
-                "escalating to @CodeOwner with a targeted human review checklist."
-            )
-            llm_resp: LLMResponse | None = None
-            used_llm_flag = False
-
-            if use_llm and self._optional_router is not None:
-                try:
-                    agent_res = await self._invoke_structured(
-                        tier=ModelTier.REASONING,
-                        messages=self._build_high_risk_checklist_messages(
-                            diff=diff,
-                            policy_result=policy_result,
-                            review_report=review_report,
-                            ci_status=ci_status,
-                        ),
-                        response_model=_HighRiskChecklistLLMOutput,
-                        pr_run_id=pr_run_id,
-                        used_tokens=used_tokens,
-                        token_budget=policy.limits.max_tokens_per_pr,
-                    )
-                    llm_resp = agent_res.llm_response
-                    used_llm_flag = True
-                    if agent_res.output.summary.strip():
-                        summary = agent_res.output.summary.strip()
-                    if agent_res.output.human_review_checklist:
-                        checklist = agent_res.output.human_review_checklist
-                except TokenBudgetExceededError:
-                    reasons.append(
-                        "Token budget exhausted before reasoning checklist; using deterministic checklist."
-                    )
-
-            decision = ApprovalDecision(
-                decision="ESCALATE_TO_HUMAN",
-                risk_level=risk,
-                summary=summary,
-                reasons=reasons,
-                human_review_checklist=checklist,
-                recommended_labels=["mergegate:needs-human-review", "risk:high"],
-                used_llm=used_llm_flag,
-            )
-            logger.info(
-                "approver_decision_made",
-                decision=decision.decision,
-                risk=risk.value,
-                used_llm=used_llm_flag,
-            )
-            return ApproverResult(decision=decision, llm_response=llm_resp)
 
         # Gate 3: Blocking review findings -> REQUEST_CHANGES
         if review_report.blocking_issues_count > 0:
@@ -348,6 +296,24 @@ class ApproverAgent(BaseAgent):
             logger.info("approver_decision_made", decision=decision.decision, risk=risk.value)
             return ApproverResult(decision=decision)
 
+        # Gate 5b: HIGH-risk PRs must never fall through to MEDIUM auto-approve
+        if risk is RiskLevel.HIGH:
+            return await self._escalate_high_risk(
+                diff=diff,
+                policy=policy,
+                policy_result=policy_result,
+                review_report=review_report,
+                ci_status=ci_status,
+                steward_outcome=steward_outcome,
+                pr_run_id=pr_run_id,
+                used_tokens=used_tokens,
+                use_llm=use_llm,
+                lead_reason=(
+                    "HIGH-risk PR is never eligible for automated approval "
+                    "(auto-approve only applies to LOW/MEDIUM risk); escalating to human review."
+                ),
+            )
+
         # Gate 6: MEDIUM-risk auto-approve (clean deterministic path vs boundary LLM adjudication)
         if not policy.approvals.auto_approve_medium_risk:
             reasons.append("Repository policy disables auto-approval for MEDIUM-risk PRs.")
@@ -362,7 +328,7 @@ class ApproverAgent(BaseAgent):
                     review_report=review_report,
                     steward_outcome=steward_outcome,
                 ),
-                recommended_labels=["mergegate:needs-human-review", "risk:medium"],
+                recommended_labels=["mergegate:needs-human-review", f"risk:{risk.value.lower()}"],
                 used_llm=False,
             )
             logger.info("approver_decision_made", decision=decision.decision, risk=risk.value)
@@ -378,7 +344,7 @@ class ApproverAgent(BaseAgent):
                 risk_level=risk,
                 summary="Medium-risk change verified cleanly with green CI; eligible for auto-approval.",
                 reasons=reasons,
-                recommended_labels=["mergegate:approved", "risk:medium"],
+                recommended_labels=["mergegate:approved", f"risk:{risk.value.lower()}"],
                 used_llm=False,
             )
             logger.info("approver_decision_made", decision=decision.decision, risk=risk.value)
@@ -412,7 +378,7 @@ class ApproverAgent(BaseAgent):
                     summary=out.summary,
                     reasons=out.reasons or ["Boundary adjudication by reasoning ApproverAgent."],
                     human_review_checklist=out.human_review_checklist,
-                    recommended_labels=[label, "risk:medium"],
+                    recommended_labels=[label, f"risk:{risk.value.lower()}"],
                     used_llm=True,
                 )
                 logger.info(
@@ -440,11 +406,93 @@ class ApproverAgent(BaseAgent):
                 review_report=review_report,
                 steward_outcome=steward_outcome,
             ),
-            recommended_labels=["mergegate:needs-human-review", "risk:medium"],
+            recommended_labels=["mergegate:needs-human-review", f"risk:{risk.value.lower()}"],
             used_llm=False,
         )
         logger.info("approver_decision_made", decision=decision.decision, risk=risk.value)
         return ApproverResult(decision=decision)
+
+    async def _escalate_high_risk(
+        self,
+        *,
+        diff: PRDiff,
+        policy: PRPolicy,
+        policy_result: PolicyEvaluationResult,
+        review_report: ReviewReport,
+        ci_status: CIStatus,
+        steward_outcome: StewardOutcome | None,
+        pr_run_id: str | None,
+        used_tokens: int,
+        use_llm: bool,
+        lead_reason: str,
+    ) -> ApproverResult:
+        """Escalate a HIGH-risk PR to human review with a targeted checklist (never auto-approve)."""
+        logger = get_logger("mergegate.agents.approver", pr_run_id=pr_run_id)
+        risk = policy_result.final_risk
+        reasons: list[str] = [lead_reason]
+        reasons.extend(policy_result.reasons)
+        if review_report.blocking_issues_count > 0:
+            reasons.append(
+                f"Reviewer reported {review_report.blocking_issues_count} blocking issue(s)."
+            )
+        if ci_status.state != "success":
+            reasons.append(f"Remote CI status is '{ci_status.state}'.")
+
+        checklist = _build_deterministic_checklist(
+            diff=diff,
+            policy_result=policy_result,
+            review_report=review_report,
+            steward_outcome=steward_outcome,
+        )
+        summary = (
+            "High-risk change pre-reviewed by MergeGate. Auto-approval is forbidden; "
+            "escalating to @CodeOwner with a targeted human review checklist."
+        )
+        llm_resp: LLMResponse | None = None
+        used_llm_flag = False
+
+        if use_llm and self._optional_router is not None:
+            try:
+                agent_res = await self._invoke_structured(
+                    tier=ModelTier.REASONING,
+                    messages=self._build_high_risk_checklist_messages(
+                        diff=diff,
+                        policy_result=policy_result,
+                        review_report=review_report,
+                        ci_status=ci_status,
+                    ),
+                    response_model=_HighRiskChecklistLLMOutput,
+                    pr_run_id=pr_run_id,
+                    used_tokens=used_tokens,
+                    token_budget=policy.limits.max_tokens_per_pr,
+                )
+                llm_resp = agent_res.llm_response
+                used_llm_flag = True
+                if agent_res.output.summary.strip():
+                    summary = agent_res.output.summary.strip()
+                if agent_res.output.human_review_checklist:
+                    checklist = agent_res.output.human_review_checklist
+            except TokenBudgetExceededError:
+                reasons.append(
+                    "Token budget exhausted before reasoning checklist; using deterministic checklist."
+                )
+
+        decision = ApprovalDecision(
+            decision="ESCALATE_TO_HUMAN",
+            risk_level=risk,
+            summary=summary,
+            reasons=reasons,
+            human_review_checklist=checklist,
+            recommended_labels=["mergegate:needs-human-review", "risk:high"],
+            used_llm=used_llm_flag,
+        )
+        logger.info(
+            "approver_decision_made",
+            decision=decision.decision,
+            risk=risk.value,
+            used_llm=used_llm_flag,
+        )
+        return ApproverResult(decision=decision, llm_response=llm_resp)
 
     @staticmethod
     def _build_high_risk_checklist_messages(
