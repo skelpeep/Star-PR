@@ -4,16 +4,19 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.agents.reviewer import ReviewerAgent
 from app.config import Settings, get_settings
 from app.core.llm_router import LLMRouter
+from app.core.review_pipeline import ReadOnlyReviewPipeline
 from app.db.models import AuditLog, PRRun, PRRunStatus
 from app.db.session import create_db_engine, create_session_factory, init_db
 from app.logging import bind_pr_run_id, clear_log_context, configure_logging, get_logger
+from app.policy.engine import PolicyEngine
 from app.providers.base import GitProvider, WebhookEvent
 from app.providers.github import GitHubProvider
 
@@ -40,7 +43,7 @@ class WebhookAckResponse(BaseModel):
 
 
 class PRRunDetailResponse(BaseModel):
-    """Minimal PR run inspection response for Phase 1 verification."""
+    """PR run inspection response."""
 
     id: str
     provider: str
@@ -68,7 +71,7 @@ def _build_default_provider(settings: Settings) -> GitProvider:
             api_base_url=settings.github_api_base_url,
         )
     raise NotImplementedError(
-        f"Provider '{settings.git_provider}' is not implemented yet in Phase 1 (GitHub is active)."
+        f"Provider '{settings.git_provider}' is not implemented yet (GitHub is active)."
     )
 
 
@@ -97,6 +100,10 @@ def create_app(
     engine: Engine | None = None,
     git_provider: GitProvider | None = None,
     llm_router: LLMRouter | None = None,
+    policy_engine: PolicyEngine | None = None,
+    reviewer_agent: ReviewerAgent | None = None,
+    auto_run_pipeline: bool = True,
+    use_semantic_classifier: bool = True,
 ) -> FastAPI:
     """Create and wire the MergeGate FastAPI application with injectable dependencies."""
     app_settings = settings or get_settings()
@@ -106,16 +113,25 @@ def create_app(
     session_factory: sessionmaker[Session] = create_session_factory(db_engine)
     provider = git_provider or _build_default_provider(app_settings)
     router = llm_router or LLMRouter.from_settings(app_settings)
+    p_engine = policy_engine or PolicyEngine(llm_router=router)
+    reviewer = reviewer_agent or ReviewerAgent(llm_router=router)
+    review_pipeline = ReadOnlyReviewPipeline(
+        session_factory=session_factory,
+        git_provider=provider,
+        policy_engine=p_engine,
+        reviewer_agent=reviewer,
+        use_semantic_classifier=use_semantic_classifier,
+    )
 
     @asynccontextmanager
-    async def lifespan(app_instance: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app_instance: FastAPI) -> AsyncGenerator[None, None]:
         init_db(db_engine)
         yield
         await provider.aclose()
 
     app = FastAPI(
         title=app_settings.app_name,
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.settings = app_settings
@@ -123,6 +139,9 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.git_provider = provider
     app.state.llm_router = router
+    app.state.policy_engine = p_engine
+    app.state.reviewer_agent = reviewer
+    app.state.review_pipeline = review_pipeline
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -137,7 +156,10 @@ def create_app(
         response_model=WebhookAckResponse,
         status_code=status.HTTP_202_ACCEPTED,
     )
-    async def github_webhook(request: Request) -> WebhookAckResponse:
+    async def github_webhook(
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> WebhookAckResponse:
         clear_log_context()
         raw_body = await request.body()
         headers = dict(request.headers.items())
@@ -214,8 +236,9 @@ def create_app(
             session.add(audit)
             session.commit()
 
-            bind_pr_run_id(pr_run.id)
-            logger = get_logger("mergegate.webhook", pr_run_id=pr_run.id)
+            pr_run_id = pr_run.id
+            bind_pr_run_id(pr_run_id)
+            logger = get_logger("mergegate.webhook", pr_run_id=pr_run_id)
             logger.info(
                 "webhook_pr_run_created",
                 repo=pr_run.repo_full_name,
@@ -224,14 +247,17 @@ def create_app(
                 mode=pr_run.mode,
             )
 
-            return WebhookAckResponse(
-                status="accepted",
-                pr_run_id=pr_run.id,
-                repo_full_name=pr_run.repo_full_name,
-                pr_number=pr_run.pr_number,
-                head_sha=pr_run.head_sha,
-                mode=pr_run.mode,
-            )
+        if auto_run_pipeline:
+            background_tasks.add_task(review_pipeline.execute, pr_run_id)
+
+        return WebhookAckResponse(
+            status="accepted",
+            pr_run_id=pr_run_id,
+            repo_full_name=event.repo_full_name,
+            pr_number=event.pr_number,
+            head_sha=event.head_sha,
+            mode=app_settings.default_mode,
+        )
 
     @app.get("/api/v1/runs/{pr_run_id}", response_model=PRRunDetailResponse)
     async def get_pr_run(pr_run_id: str) -> PRRunDetailResponse:

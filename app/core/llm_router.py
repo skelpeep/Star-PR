@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from enum import StrEnum
@@ -70,6 +71,7 @@ async def _default_litellm_acompletion(**kwargs: Any) -> Any:
 def _default_litellm_cost(completion_response: Any) -> float:
     """Safely compute USD cost via litellm.completion_cost, defaulting to 0.0 if unknown."""
     try:
+        os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         import litellm
 
         cost = litellm.completion_cost(completion_response=completion_response)

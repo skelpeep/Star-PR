@@ -23,6 +23,7 @@ def test_health_and_github_webhook_flow(
         settings=test_settings,
         engine=db_engine,
         git_provider=provider,
+        auto_run_pipeline=False,
     )
 
     with TestClient(app) as client:
