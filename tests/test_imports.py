@@ -7,6 +7,7 @@ import pytest
 
 ISOLATED_MODULES: tuple[str, ...] = (
     "app.main",
+    "app.api.dashboard",
     "app.agents.base",
     "app.agents.reviewer",
     "app.agents.steward",

@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.agents.approver import ApproverAgent
 from app.agents.reviewer import ReviewerAgent
 from app.agents.steward import StewardAgent
+from app.api.dashboard import build_dashboard_router
 from app.config import Settings, get_settings
 from app.core.llm_router import LLMRouter
 from app.core.review_pipeline import ReadOnlyReviewPipeline
@@ -181,9 +183,17 @@ def create_app(
 
     app = FastAPI(
         title=app_settings.app_name,
-        version="0.4.1",
+        version="0.5.0",
         lifespan=lifespan,
     )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=app_settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(build_dashboard_router())
     app.state.settings = app_settings
     app.state.engine = db_engine
     app.state.session_factory = session_factory

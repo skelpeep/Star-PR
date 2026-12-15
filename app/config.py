@@ -45,6 +45,18 @@ class Settings(BaseSettings):
     steward_max_steps_per_attempt: int = Field(default=8, ge=1)
     steward_max_patch_bytes: int = Field(default=65_536, gt=0)
 
+    # Dashboard CORS origins (Vite dev server defaults)
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:4173",
+            "http://127.0.0.1:4173",
+        ]
+    )
+
 
 def get_settings() -> Settings:
     """Return a freshly loaded Settings instance."""
