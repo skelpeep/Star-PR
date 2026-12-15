@@ -1,8 +1,8 @@
 # Phase 3 阶段报告：沙箱执行器、防作弊护栏与 PR Steward Agent（自动修复闭环）
 
-- **前序基线提交**：`53b91be`
+- **前序基线提交**：`53b91be` → `44a3ca5`（初版）→ 验收修复闭环
 - **Git 仓库**：`https://github.com/skelpeep/Star-PR.git` (`main`)
-- **阶段状态**：✅ 已完成全部安全加固与 Phase 3 核心交付，全量离线测试与静态检查通过
+- **阶段状态**：✅ 已完成初版交付及全部 P0/P1 验收问题修复（离线测试、冷导入与静态检查全绿；真实 Docker 运行时测试已提供可选用例 `MERGEGATE_RUN_DOCKER_TESTS=1`）
 
 ---
 
@@ -49,7 +49,19 @@
 | 重试次数耗尽与 Token 预算耗尽自动熔断并升级人工 | 单元测试 | ✅ 通过（1/1） | `tests/test_steward_agent.py` |
 | 端到端 Mock 路径 A：`修复任务 → 沙箱修改 → 护栏放行 → 验证通过 → 导出补丁 & 状态回流 REVIEWING` | SQLite 持久化 E2E 测试 | ✅ 通过（1/1） | `tests/test_steward_agent.py` |
 | 端到端 Mock 路径 B：`试图 skip 测试 → 护栏拦截（未执行验证）→ 丢弃改动 → ESCALATE_TO_HUMAN & 留存 Diff 快照` | SQLite 持久化 E2E 测试 | ✅ 通过（1/1） | `tests/test_steward_agent.py` |
-| Phase 1 & Phase 2 全量回归 + 静态代码检查 | `.venv\Scripts\pytest.exe -v` & `ruff check app tests` | ✅ `34 passed in 0.98s`，0 Lint 错误 | 全量测试套件 |
+| Phase 1 & Phase 2 全量回归 + 静态代码检查 | `.venv\Scripts\pytest.exe -v` & `ruff check app tests` | ✅ `47 passed, 1 skipped`，0 Lint 错误 | 全量测试套件 |
+| 独立冷启动模块导入（`app.main`、`app.agents.steward` 等 10 个模块） | 子进程冷启动回归测试 + CLI 实测 | ✅ 10/10 通过，无循环导入 | `tests/test_imports.py` |
+| 清理失败安全语义（`exit_code==0 & cleanup_failed==True => succeeded=False` + Steward 拒绝导出） | 单元测试 + E2E 集成测试 | ✅ 3/3 通过 | `tests/test_sandbox_cleanup_semantics.py` |
+| 非 root 容器用户强制校验（默认 `1000:1000`，拒绝 `0`/`root`）与 `base_sha` 策略绑定 | 单元测试 + E2E 断言 | ✅ 通过 | `tests/test_sandbox_cleanup_semantics.py`, `tests/test_review_pipeline_e2e.py` |
+| 真实 Docker 运行时冒烟测试（可选） | `MERGEGATE_RUN_DOCKER_TESTS=1` | ⚠️ 离线环境默认 `SKIPPED` | `tests/test_sandbox_runtime_optional.py` |
+
+### 2.1 验收复审修复记录（P0 / P1 & 安全增强）
+1. **修复 P0（循环导入阻塞启动）**：从 [app/core/__init__.py](../../app/core/__init__.py) 移除对高层编排模块 `review_pipeline`、`steward_service` 的急切导入，仅保留低耦合基础原语；新增 [tests/test_imports.py](../../tests/test_imports.py) 对 10 个核心模块做独立子进程冷导入回归。
+2. **修复 P1（容器清理失败误判成功）**：在 [app/core/sandbox.py](../../app/core/sandbox.py) 的 `SandboxCommandResult.succeeded` 中增加 `and not self.cleanup_failed`；新增 [tests/test_sandbox_cleanup_semantics.py](../../tests/test_sandbox_cleanup_semantics.py) 验证 `exit_code == 0` 且 `cleanup_failed == True` 时 Steward 必须拒绝导出补丁并升级人工。
+3. **非阻塞安全增强（6.1 & 6.2）**：
+   - `SandboxConfig` 新增非 root 用户配置 `user: str = "1000:1000"`（校验器显式拒绝 `0`/`0:0`/`root`），下发至 Docker SDK `containers.run(..., user=...)`。
+   - 在 `WebhookEvent` 与 `PRRun` 中持久化 `base_sha`，`ReadOnlyReviewPipeline` 优先使用不可变 `base_sha` 读取 `.pr-policy.yaml`（无 `base_sha` 时再回退 `base_branch`）。
+   - `StewardRunService` 新增终态幂等守卫：当 `PRRun.status == ESCALATE_TO_HUMAN` 时直接跳过重复自动修复。
 
 ---
 

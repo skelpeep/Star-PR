@@ -551,8 +551,9 @@ class StewardAgent(BaseAgent):
                     all_verified = False
                     attempt_failures.append(
                         f"Command {argv} failed (exit={v_res.exit_code}, "
-                        f"timed_out={v_res.timed_out}, startup_failed={v_res.startup_failed}): "
-                        f"{v_res.error or v_res.stderr or v_res.stdout}"
+                        f"timed_out={v_res.timed_out}, startup_failed={v_res.startup_failed}, "
+                        f"cleanup_failed={v_res.cleanup_failed}): "
+                        f"{v_res.cleanup_error or v_res.error or v_res.stderr or v_res.stdout}"
                     )
                     break
 

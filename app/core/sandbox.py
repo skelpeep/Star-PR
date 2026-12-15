@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.logging import get_logger
 
@@ -84,6 +84,7 @@ class SandboxConfig(BaseModel):
     """Hardened container isolation parameters for PR Steward execution."""
 
     image: str = "python:3.12-slim"
+    user: str = "1000:1000"
     workspace_mount_path: str = "/workspace"
     network_mode: Literal["none"] = "none"
     privileged: Literal[False] = False
@@ -98,6 +99,17 @@ class SandboxConfig(BaseModel):
     allowed_commands: tuple[str, ...] = ("pytest", "ruff", "mypy", "python", "python3")
     allowed_python_modules: tuple[str, ...] = ("pytest", "ruff", "mypy", "unittest")
     max_output_bytes: int = Field(default=65_536, gt=0)
+
+    @field_validator("user")
+    @classmethod
+    def _reject_root_user(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Sandbox container user must be a non-empty non-root UID:GID")
+        uid_part = cleaned.split(":", 1)[0].strip().lower()
+        if uid_part in {"0", "root"}:
+            raise ValueError(f"Sandbox container must not run as root user: '{value}'")
+        return cleaned
 
 
 class SandboxCommandResult(BaseModel):
@@ -123,6 +135,7 @@ class SandboxCommandResult(BaseModel):
             and not self.timed_out
             and not self.cancelled
             and not self.startup_failed
+            and not self.cleanup_failed
         )
 
 
@@ -290,6 +303,7 @@ class SandboxRunner:
 
         run_kwargs: dict[str, Any] = {
             "detach": True,
+            "user": self._config.user,
             "working_dir": validated_workdir,
             "environment": validated_env,
             "network_mode": self._config.network_mode,

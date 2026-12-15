@@ -142,6 +142,7 @@ async def test_sandbox_enforces_hardened_docker_flags(workspace_dir: Path) -> No
     assert manager.last_run_call is not None
 
     kwargs = manager.last_run_call["kwargs"]
+    assert kwargs["user"] == "1000:1000"
     assert kwargs["privileged"] is False
     assert kwargs["cap_drop"] == ["ALL"]
     assert kwargs["security_opt"] == ["no-new-privileges:true"]
@@ -234,5 +235,6 @@ async def test_sandbox_startup_failure_timeout_cancel_and_cleanup_failure(
     )
     assert cleanup_res.exit_code == 0
     assert cleanup_res.cleanup_failed is True
+    assert cleanup_res.succeeded is False
     assert cleanup_res.cleanup_error is not None
     assert audits[-1][0] == "sandbox_cleanup_failed"

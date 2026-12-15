@@ -29,6 +29,7 @@ def build_github_pr_payload(
     pr_number: int = 42,
     head_sha: str = "abc123def456",
     base_branch: str = "main",
+    base_sha: str = "base000sha111",
     head_branch: str = "feat/demo",
     title: str = "Refactor helper naming",
     author: str = "alice",
@@ -42,7 +43,7 @@ def build_github_pr_payload(
             "number": pr_number,
             "title": title,
             "user": {"login": author},
-            "base": {"ref": base_branch},
+            "base": {"ref": base_branch, "sha": base_sha},
             "head": {"ref": head_branch, "sha": head_sha},
         },
     }

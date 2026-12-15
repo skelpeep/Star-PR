@@ -53,6 +53,7 @@ class WebhookEvent(BaseModel):
     pr_number: int
     head_sha: str
     base_branch: str = "main"
+    base_sha: str | None = None
     head_branch: str = ""
     title: str = ""
     author: str = ""

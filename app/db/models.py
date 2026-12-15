@@ -76,6 +76,7 @@ class PRRun(Base):
     pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
     head_sha: Mapped[str] = mapped_column(String(64), nullable=False)
     base_branch: Mapped[str] = mapped_column(String(255), nullable=False, default="main")
+    base_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     head_branch: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     title: Mapped[str] = mapped_column(String(500), nullable=False, default="")
     author: Mapped[str] = mapped_column(String(255), nullable=False, default="")

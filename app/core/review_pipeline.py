@@ -54,19 +54,19 @@ class ReadOnlyReviewPipeline:
                 raise LookupError(f"PRRun '{pr_run_id}' not found")
             repo_full_name = run.repo_full_name
             pr_number = run.pr_number
-            base_branch = run.base_branch
+            trusted_policy_ref = run.base_sha or run.base_branch
             pr_title = run.title
             run.status = PRRunStatus.POLICY_EVAL.value
             session.commit()
 
         try:
             diff = await self._git_provider.get_pr_diff(repo_full_name, pr_number)
-            # Security invariant: always load .pr-policy.yaml from the trusted base branch,
-            # never from the untrusted PR head_sha.
+            # Security invariant: always load .pr-policy.yaml from the trusted immutable base_sha
+            # (falling back to base_branch only if base_sha is unavailable), never from head_sha.
             raw_policy = await self._git_provider.get_file_content(
                 repo_full_name,
                 POLICY_FILE_PATH,
-                ref=base_branch,
+                ref=trusted_policy_ref,
             )
             policy = load_policy_yaml(raw_policy)
 

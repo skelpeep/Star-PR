@@ -40,6 +40,19 @@ class StewardRunService:
             run = session.get(PRRun, pr_run_id)
             if run is None:
                 raise LookupError(f"PRRun '{pr_run_id}' not found")
+            if run.status == PRRunStatus.ESCALATE_TO_HUMAN.value:
+                logger.info(
+                    "steward_skipped_already_escalated",
+                    repo=run.repo_full_name,
+                    pr_number=run.pr_number,
+                )
+                return StewardOutcome(
+                    status="ESCALATE_TO_HUMAN",
+                    summary="PR run is already escalated to human; automatic Steward retry skipped.",
+                    attempts_used=run.steward_retries,
+                    exported_patch=None,
+                    escalation_reason="already_escalated_to_human",
+                )
             initial_used_tokens = run.total_prompt_tokens + run.total_completion_tokens
             run.status = PRRunStatus.STEWARD_FIXING.value
             session.add(

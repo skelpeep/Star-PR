@@ -1,4 +1,9 @@
-"""Core orchestration, routing, sandbox, and guardrail primitives for MergeGate."""
+"""Core low-level primitives for MergeGate (routing, sandbox, guardrails).
+
+High-level orchestration modules (e.g., ``app.core.review_pipeline``,
+``app.core.steward_service``) are intentionally not re-exported here to avoid
+circular imports with ``app.agents``. Import them directly via their full path.
+"""
 
 from app.core.guardrails import GuardrailResult, GuardrailViolation, TestTamperingGuardrail
 from app.core.llm_router import (
@@ -9,7 +14,6 @@ from app.core.llm_router import (
     ModelTier,
     TokenBudgetExceededError,
 )
-from app.core.review_pipeline import ReadOnlyReviewPipeline, ReviewPipelineResult
 from app.core.sandbox import (
     SandboxCancelledError,
     SandboxCommandResult,
@@ -17,7 +21,6 @@ from app.core.sandbox import (
     SandboxRunner,
     SandboxSecurityError,
 )
-from app.core.steward_service import StewardRunService
 
 __all__ = [
     "GuardrailResult",
@@ -27,14 +30,11 @@ __all__ = [
     "LLMRouter",
     "LLMUsage",
     "ModelTier",
-    "ReadOnlyReviewPipeline",
-    "ReviewPipelineResult",
     "SandboxCancelledError",
     "SandboxCommandResult",
     "SandboxConfig",
     "SandboxRunner",
     "SandboxSecurityError",
-    "StewardRunService",
     "TestTamperingGuardrail",
     "TokenBudgetExceededError",
 ]

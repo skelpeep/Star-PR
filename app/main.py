@@ -211,6 +211,7 @@ def create_app(
                 pr_number=event.pr_number,
                 head_sha=event.head_sha,
                 base_branch=event.base_branch,
+                base_sha=event.base_sha,
                 head_branch=event.head_branch,
                 title=event.title,
                 author=event.author,

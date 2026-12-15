@@ -66,8 +66,8 @@ def test_webhook_to_markdown_comment_end_to_end_observe_mode(
             )
 
         if path == "/repos/acme/mergegate-demo/contents/.pr-policy.yaml":
-            # Security check: policy must be fetched from trusted base_branch ('main'), not head_sha
-            assert request.url.params.get("ref") == "main"
+            # Security check: policy must be fetched from immutable trusted base_sha, not head_sha
+            assert request.url.params.get("ref") == "base000sha111"
             return httpx.Response(
                 200,
                 json={"type": "file", "encoding": "base64", "content": encoded_policy},

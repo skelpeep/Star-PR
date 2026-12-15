@@ -141,6 +141,7 @@ class GitHubProvider(GitProvider):
         if not repo_full_name or not head_sha:
             raise ValueError("Invalid GitHub pull_request payload: missing repo full_name or head sha")
 
+        raw_base_sha = str(base.get("sha", "")).strip()
         return WebhookEvent(
             provider=self.provider_name,
             delivery_id=_get_header_ci(headers, "X-GitHub-Delivery"),
@@ -150,6 +151,7 @@ class GitHubProvider(GitProvider):
             pr_number=pr_number,
             head_sha=head_sha,
             base_branch=str(base.get("ref", "main")),
+            base_sha=raw_base_sha or None,
             head_branch=str(head.get("ref", "")),
             title=str(pr.get("title", "")),
             author=str(user.get("login", "")),
